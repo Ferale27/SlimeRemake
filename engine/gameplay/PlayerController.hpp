@@ -1,0 +1,146 @@
+#pragma once
+
+#include "core/Types.hpp"
+
+#include <array>
+
+#include <glm/vec3.hpp>
+
+namespace slime {
+
+struct FrameInput;
+class PhysicsWorld;
+
+// Exact constants ported 1:1 from reference/Assembly-CSharp/vp_FPController.cs,
+// EnergyJetpack.cs, and WeaponVacuum.cs.
+namespace PlayerConstants {
+    inline constexpr f32 FIXED_DT                    = 1.0f / 60.0f;
+    inline constexpr f32 MOTOR_ACCELERATION          = 0.18f;
+    inline constexpr f32 MOTOR_DAMPING               = 0.17f;
+    inline constexpr f32 MOTOR_BACKWARDS_SPEED       = 0.65f;
+    inline constexpr f32 MOTOR_AIR_SPEED             = 0.35f;
+    inline constexpr f32 SPRINT_SPEED_MULTIPLIER     = 1.55f;
+    inline constexpr f32 MOTOR_JUMP_FORCE            = 0.18f;
+    inline constexpr f32 MOTOR_JUMP_FORCE_DAMPING    = 0.08f;
+    inline constexpr f32 MOTOR_JUMP_FORCE_HOLD       = 0.003f;
+    inline constexpr f32 MOTOR_JUMP_FORCE_HOLD_DAMP  = 0.50f;
+    inline constexpr i32 JUMP_HOLD_SKIP_FRAMES       = 2;
+    inline constexpr f32 PHYSICS_GRAVITY_MODIFIER    = 0.20f;
+    inline constexpr f32 UNITY_FIXED_UNITS_TO_MPS    = 60.0f; // vp_FPController throttle is per fixed frame
+
+    inline constexpr f32 ENERGY_MAX                  = 100.0f;
+    inline constexpr f32 ENERGY_REGEN_PER_SEC        = 30.0f;
+    inline constexpr f32 SPRINT_ENERGY_PER_SEC       = 12.0f;
+    inline constexpr f32 JETPACK_ENERGY_PER_SEC      = 33.3f;
+    inline constexpr f32 JETPACK_INIT_ENERGY_USED    = 10.0f;
+    inline constexpr f32 JETPACK_START_THRESHOLD_SEC = 0.45f;
+    inline constexpr f32 JETPACK_MIN_START_ENERGY    = JETPACK_START_THRESHOLD_SEC * JETPACK_ENERGY_PER_SEC + JETPACK_INIT_ENERGY_USED; // 24.985f
+    inline constexpr f32 JETPACK_VEL_THRESHOLD       = 0.5f;
+    inline constexpr f32 JETPACK_HOVER_HEIGHT        = 7.0f;
+    inline constexpr f32 JETPACK_HOVER_FUDGE         = 2.2f;
+    inline constexpr f32 JETPACK_GRAV_PER_Y          = 0.1f;
+    inline constexpr f32 JETPACK_FALL_COMP_PER_FRAME = 0.003f;
+    inline constexpr f32 JETPACK_THRUST_FORCE        = 0.022f; // Jetpack1 state lift per fixed tick
+
+    inline constexpr f32 VAC_MAX_DIST                = 20.0f;
+    inline constexpr f32 VAC_CAPTURE_DIST            = 1.0f;
+    inline constexpr f32 VAC_EJECT_SPEED             = 25.0f;
+    inline constexpr f32 VAC_SHOOT_COOLDOWN          = 0.24f;
+    inline constexpr f32 VAC_MIN_SPRING              = 5.0f;
+    inline constexpr f32 VAC_MAX_SPRING              = 20.0f;
+    inline constexpr f32 VAC_AIRBURST_POWER          = 1200.0f;
+    inline constexpr f32 VAC_AIRBURST_RADIUS         = 20.0f;
+    inline constexpr f32 VAC_AIRBURST_ENERGY         = 20.0f;
+    inline constexpr u32 VAC_SLOT_CAPACITY           = 20;
+} // namespace PlayerConstants
+
+enum class VacMode : u8 {
+    None  = 0,
+    Vac   = 1,
+    Shoot = 2,
+};
+
+struct PlayerKinematicsState {
+    glm::vec3 motorThrottle{0.0f};
+    f32       fallSpeed             = 0.0f;
+    f32       jumpForceAcc          = 0.0f;
+    i32       jumpHoldSkipFrames    = 0;
+    f32       tempGravityMod        = 0.0f;
+    f32       energy                = PlayerConstants::ENERGY_MAX;
+    f32       hoverY                = 1e9f;
+    bool      jumpActive            = false;
+    bool      jetpackActive         = false;
+    bool      grounded              = true;
+    bool      headContact           = false;
+    bool      sprinting             = false;
+};
+
+struct PlayerMoveInputs {
+    f32  moveForward = 0.0f; // [-1, +1]
+    f32  moveRight   = 0.0f; // [-1, +1]
+    bool jumpHeld    = false;
+    bool jumpPressed = false;
+    bool sprintHeld  = false;
+};
+
+struct AmmoSlot {
+    u8  typeId = 0; // 0 = Pink, 1 = Tabby
+    u32 count  = 0;
+};
+
+// Pure deterministic 1:1 kinematic step (testable headlessly by PhysicsParityTest)
+[[nodiscard]] glm::vec3 stepPlayerKinematics(
+    PlayerKinematicsState&  state,
+    const PlayerMoveInputs& inputs,
+    const glm::vec3&        forwardDirXZ,
+    const glm::vec3&        rightDirXZ,
+    f32                     posY,
+    f32                     velY,
+    f32                     dt
+);
+
+[[nodiscard]] inline f32 computeJetpackDownwardExtraGravity(f32 posY, f32 hoverY, f32 velY) noexcept {
+    const f32 diff = posY - hoverY;
+    if (diff <= 0.0f) return 0.0f;
+    return diff * PlayerConstants::JETPACK_GRAV_PER_Y * (velY > 0.5f ? velY : 0.5f);
+}
+
+class PlayerController {
+public:
+    void init(const glm::vec3& spawnPos);
+    void update(const FrameInput& input, PhysicsWorld& physics, f32 dt, bool mouseLookEnabled);
+
+    [[nodiscard]] glm::vec3 eyePosition() const noexcept { return m_eyePos; }
+    [[nodiscard]] glm::vec3 feetPosition() const noexcept { return m_feetPos; }
+    [[nodiscard]] glm::vec3 forwardDir() const noexcept;
+    [[nodiscard]] glm::vec3 rightDir() const noexcept;
+    [[nodiscard]] glm::vec3 vacNozzlePosition() const noexcept;
+
+    [[nodiscard]] VacMode vacMode() const noexcept { return m_vacMode; }
+    [[nodiscard]] f32     energy() const noexcept { return m_state.energy; }
+    [[nodiscard]] bool    isJetpackActive() const noexcept { return m_state.jetpackActive; }
+
+    [[nodiscard]] const std::array<AmmoSlot, 4>& ammoSlots() const noexcept { return m_ammo; }
+    [[nodiscard]] u32 selectedSlot() const noexcept { return m_selectedSlot; }
+
+    [[nodiscard]] bool tryAddAmmo(u8 typeId);
+    [[nodiscard]] bool consumeShootRequest(u8& outTypeId, glm::vec3& outOrigin, glm::vec3& outDir);
+    [[nodiscard]] bool consumeAirBurstRequest(glm::vec3& outOrigin, glm::vec3& outDir);
+
+private:
+    PlayerKinematicsState   m_state{};
+    glm::vec3               m_feetPos{0.0f};
+    glm::vec3               m_eyePos{0.0f, 1.55f, 0.0f};
+    glm::vec3               m_actualVel{0.0f};
+    f32                     m_yaw   = 0.0f; // Looking toward +Z (slimes/house)
+    f32                     m_pitch = -0.05f;
+    f32                     m_fixedAccum = 0.0f;
+
+    VacMode                 m_vacMode      = VacMode::None;
+    f32                     m_shootTimer   = 0.0f;
+    bool                    m_burstPending = false;
+    u32                     m_selectedSlot = 0;
+    std::array<AmmoSlot, 4> m_ammo{};
+};
+
+} // namespace slime

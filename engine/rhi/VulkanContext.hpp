@@ -1,0 +1,118 @@
+#pragma once
+
+#include "core/Types.hpp"
+#include "rhi/Swapchain.hpp"
+
+#include <array>
+#include <atomic>
+#include <filesystem>
+#include <functional>
+#include <string>
+
+#include <vulkan/vulkan.h>
+
+struct VmaAllocator_T;
+struct VmaAllocation_T;
+using VmaAllocator  = VmaAllocator_T*;
+using VmaAllocation = VmaAllocation_T*;
+
+namespace slime {
+
+class Window;
+
+class VulkanContext {
+public:
+    static constexpr u32      MAX_FRAMES_IN_FLIGHT = 2;
+    static constexpr VkFormat DEPTH_FORMAT         = VK_FORMAT_D32_SFLOAT;
+
+    using RenderCallback = std::function<void(VkCommandBuffer cmd, u32 frameIndex, VkExtent2D extent)>;
+
+    VulkanContext() = default;
+    ~VulkanContext();
+
+    VulkanContext(const VulkanContext&)            = delete;
+    VulkanContext& operator=(const VulkanContext&) = delete;
+
+    [[nodiscard]] bool init(Window& window, bool enableValidation);
+    void shutdown();
+
+    void waitIdle() const;
+
+    [[nodiscard]] bool drawFrame(
+        Window&                      window,
+        const RenderCallback&        renderCallback,
+        const std::filesystem::path* screenshotOutPath = nullptr
+    );
+
+    [[nodiscard]] bool immediateSubmit(const std::function<void(VkCommandBuffer)>& recordFn);
+
+    [[nodiscard]] VkDevice     device() const noexcept { return m_device; }
+    [[nodiscard]] VmaAllocator allocator() const noexcept { return m_allocator; }
+    [[nodiscard]] VkFormat     swapchainFormat() const noexcept { return m_swapchain.format(); }
+    [[nodiscard]] VkExtent2D   swapchainExtent() const noexcept { return m_swapchain.extent(); }
+    [[nodiscard]] VkFormat     depthFormat() const noexcept { return DEPTH_FORMAT; }
+
+    [[nodiscard]] u32 validationErrorCount() const noexcept {
+        return m_validationErrors.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] u32 validationWarningCount() const noexcept {
+        return m_validationWarnings.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] const std::string& gpuName() const noexcept { return m_gpuName; }
+
+private:
+    struct FrameSync {
+        VkCommandPool   commandPool             = VK_NULL_HANDLE;
+        VkCommandBuffer commandBuffer           = VK_NULL_HANDLE;
+        VkSemaphore     imageAvailableSemaphore = VK_NULL_HANDLE;
+        VkFence         inFlightFence           = VK_NULL_HANDLE;
+    };
+
+    [[nodiscard]] bool createInstance(const Window& window, bool enableValidation);
+    [[nodiscard]] bool pickPhysicalDevice();
+    [[nodiscard]] bool createLogicalDevice();
+    [[nodiscard]] bool createAllocator();
+    [[nodiscard]] bool createFrameSync();
+    [[nodiscard]] bool createUploadContext();
+    [[nodiscard]] bool createDepthResources();
+    void destroyDepthResources();
+    [[nodiscard]] bool recreateSwapchainAndDepth(Window& window);
+
+    static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
+        VkDebugUtilsMessageSeverityFlagBitsEXT      severity,
+        VkDebugUtilsMessageTypeFlagsEXT             type,
+        const VkDebugUtilsMessengerCallbackDataEXT* callbackData,
+        void*                                       userData
+    );
+
+    VkInstance               m_instance       = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT m_debugMessenger = VK_NULL_HANDLE;
+    VkSurfaceKHR             m_surface        = VK_NULL_HANDLE;
+    VkPhysicalDevice         m_physicalDevice = VK_NULL_HANDLE;
+    VkDevice                 m_device         = VK_NULL_HANDLE;
+    VmaAllocator             m_allocator      = nullptr;
+
+    VkQueue m_graphicsQueue       = VK_NULL_HANDLE;
+    VkQueue m_presentQueue        = VK_NULL_HANDLE;
+    u32     m_graphicsQueueFamily = UINT32_MAX;
+    u32     m_presentQueueFamily  = UINT32_MAX;
+
+    Swapchain       m_swapchain;
+    VkImage         m_depthImage      = VK_NULL_HANDLE;
+    VkImageView     m_depthImageView  = VK_NULL_HANDLE;
+    VmaAllocation   m_depthAllocation = nullptr;
+
+    VkCommandPool   m_uploadPool   = VK_NULL_HANDLE;
+    VkCommandBuffer m_uploadCmd    = VK_NULL_HANDLE;
+    VkFence         m_uploadFence  = VK_NULL_HANDLE;
+
+    std::array<FrameSync, MAX_FRAMES_IN_FLIGHT> m_frames{};
+    u32                                         m_currentFrame = 0;
+
+    bool             m_validationEnabled = false;
+    std::string      m_gpuName;
+    std::atomic<u32> m_validationErrors{0};
+    std::atomic<u32> m_validationWarnings{0};
+};
+
+} // namespace slime

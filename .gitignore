@@ -1,0 +1,27 @@
+# Build & package outputs
+build/
+build-*/
+out/
+vcpkg_installed/
+tools/.venv/
+tools/__pycache__/
+*.spv
+
+# Copyrighted reference & cooked game data (NEVER commit original game files)
+reference/*
+!reference/README.md
+assets_cooked/*
+!assets_cooked/.gitkeep
+
+# Visual Studio / IDE / OS
+.vs/
+.vscode/
+.cache/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+*.log
+.DS_Store
+Thumbs.db

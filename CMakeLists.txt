@@ -151,7 +151,7 @@ target_link_libraries(SlimeEngine PRIVATE
 target_compile_definitions(SlimeEngine PRIVATE
     GLM_FORCE_RADIANS
     GLM_FORCE_DEPTH_ZERO_TO_ONE
-    GLM_FORCE_LEFT_HANDED=0
+    # Right-Handed is GLM's default (never define GLM_FORCE_LEFT_HANDED; GLM checks #ifdef)
     $<$<BOOL:${SLIME_ENABLE_VALIDATION}>:SLIME_VALIDATION_DEFAULT=1>
     $<$<NOT:$<BOOL:${SLIME_ENABLE_VALIDATION}>>:SLIME_VALIDATION_DEFAULT=0>
 )

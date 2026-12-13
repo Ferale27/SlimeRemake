@@ -139,7 +139,7 @@ void SlimeWorldSoA::spawn(
     velX[i]        = vx;
     velY[i]        = vy;
     velZ[i]        = vz;
-    yaw[i]         = std::atan2(vx, vz);
+    yaw[i]         = std::atan2(-vx, -vz);
     squash[i]      = initialSquash;
     squashVel[i]   = 0.0f;
     radius[i]      = r;
@@ -367,7 +367,7 @@ void SlimeSolver::step(
                     world.velY[i]       = 4.2f + fastHash01(seed ^ 0x85ebca6bu) * 2.4f;
                     world.squashVel[i] += 3.8f;
                     world.hopTimer[i]   = 0.9f + fastHash01(seed ^ 0xc2b2ae35u) * 2.5f;
-                    world.yaw[i]        = angle;
+                    world.yaw[i]        = std::atan2(-world.velX[i], -world.velZ[i]);
                 }
             }
         }
@@ -386,14 +386,14 @@ void SlimeSolver::step(
             if (vn > 0.0f) {
                 world.velX[i] -= 1.6f * vn * nx;
                 world.velZ[i] -= 1.6f * vn * nz;
-                world.yaw[i]   = std::atan2(world.velX[i], world.velZ[i]);
+                world.yaw[i]   = std::atan2(-world.velX[i], -world.velZ[i]);
             }
         }
 
         // Face velocity direction smoothly while moving
         const f32 hSpeed2 = world.velX[i] * world.velX[i] + world.velZ[i] * world.velZ[i];
         if (hSpeed2 > 0.25f) {
-            world.yaw[i] = std::atan2(world.velX[i], world.velZ[i]);
+            world.yaw[i] = std::atan2(-world.velX[i], -world.velZ[i]);
         }
 
         ++i;

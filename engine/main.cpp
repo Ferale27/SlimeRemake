@@ -33,8 +33,9 @@ int main(int argc, char** argv) {
     bool                  smokeTest    = false;
     bool                  stressTest   = false;
     bool                  phase2Viewer = false;
-    bool                  testPhysics  = false;
-    slime::u32            smokeFrames  = 5;
+    bool                  testPhysics   = false;
+    bool                  hasFrameLimit = false;
+    slime::u32            smokeFrames   = 5;
     std::filesystem::path cliScreenshot;
 
     for (int i = 1; i < argc; ++i) {
@@ -49,6 +50,7 @@ int main(int argc, char** argv) {
             testPhysics = true;
         } else if (arg == "--frames" && (i + 1) < argc) {
             smokeFrames = static_cast<slime::u32>(std::strtoul(argv[++i], nullptr, 10));
+            hasFrameLimit = true;
         } else if (arg == "--screenshot" && (i + 1) < argc) {
             cliScreenshot = argv[++i];
         }
@@ -168,7 +170,7 @@ int main(int argc, char** argv) {
         }
         ++framesRendered;
 
-        if ((smokeTest || !cliScreenshot.empty()) && framesRendered >= smokeFrames) {
+        if ((smokeTest || hasFrameLimit || !cliScreenshot.empty()) && framesRendered >= smokeFrames) {
             break;
         }
     }

@@ -134,8 +134,8 @@ bool createGraphicsPipeline(
     rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
     rasterizer.lineWidth   = 1.0f;
     rasterizer.cullMode    = desc.cullMode;
-    // proj[1][1] *= -1 flips clip-space Y (det = -1), so right-handed CCW meshes become CW in Vulkan framebuffer space.
-    rasterizer.frontFace   = VK_FRONT_FACE_CLOCKWISE;
+    // True Right-Handed lookAtRH + perspectiveRH_ZO + proj[1][1] *= -1.0f maps RH CCW meshes to CCW in Vulkan's Y-down framebuffer.
+    rasterizer.frontFace   = VK_FRONT_FACE_COUNTER_CLOCKWISE;
 
     VkPipelineMultisampleStateCreateInfo multisampling{};
     multisampling.sType                = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;

@@ -18,6 +18,7 @@
    - `build-verify` **Debug**: Ninja + `dxc -WX` (12 shaders `.spv`), `--smoke-test --stress-test` (5.000 slimes): **0 errores y 0 warnings de `VK_LAYER_KHRONOS_validation`**.
    - `build-verify` **Release**: `--smoke-test --stress-test` (5.000 slimes): **0 errores y 0 warnings de `VK_LAYER_KHRONOS_validation`**.
    - **Benchmark Release (5.000 slimes simultáneos en el Rancho real, GTX 960)**: **186.5 FPS de media**, **Solver AVX2 = 3.073 ms/frame** (10.419 frames continuos).
+   - **Corrección Right-Handed (`GLM_FORCE_LEFT_HANDED` eliminado + winding `CCW` + controles FPS)**: restaurado el espacio Right-Handed real en GLM, controles `WASD`/ratón sin inversión, `--frames N` en CLI y verificación visual completa con 0 errores/warnings de validación.
 
 ---
 

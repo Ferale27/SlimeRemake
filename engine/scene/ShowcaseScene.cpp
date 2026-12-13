@@ -119,13 +119,13 @@ bool ShowcaseScene::init(
 
     // Ranch rocks framing the background
     {
-        glm::mat4 m = glm::translate(glm::mat4(1.0f), {1.65f, 0.34f, 0.95f});
+        glm::mat4 m = glm::translate(glm::mat4(1.0f), {-1.65f, 0.34f, 0.95f});
         m = glm::rotate(m, 0.55f, {0.0f, 1.0f, 0.0f});
         m = glm::scale(m, {1.35f, 1.55f, 1.35f});
         setObj(OBJ_ROCK_RIGHT, m);
     }
     {
-        glm::mat4 m = glm::translate(glm::mat4(1.0f), {-1.75f, 0.28f, 1.05f});
+        glm::mat4 m = glm::translate(glm::mat4(1.0f), {1.75f, 0.28f, 1.05f});
         m = glm::rotate(m, -1.15f, {0.0f, 1.0f, 0.0f});
         m = glm::scale(m, {1.15f, 1.35f, 1.15f});
         setObj(OBJ_ROCK_LEFT, m);
@@ -133,12 +133,12 @@ bool ShowcaseScene::init(
 
     // Pink Slime (left) and Tabby Slime (right, 3/4 angle so ears + face + striped tail all show)
     {
-        glm::mat4 m = glm::translate(glm::mat4(1.0f), {-0.66f, 0.42f, -0.04f});
+        glm::mat4 m = glm::translate(glm::mat4(1.0f), {0.66f, 0.42f, -0.04f});
         m = glm::rotate(m, 0.24f, {0.0f, 1.0f, 0.0f});
         setObj(OBJ_PINK_SLIME, m);
     }
     {
-        glm::mat4 m = glm::translate(glm::mat4(1.0f), {0.64f, 0.42f, -0.04f});
+        glm::mat4 m = glm::translate(glm::mat4(1.0f), {-0.64f, 0.42f, -0.04f});
         m = glm::rotate(m, -0.46f, {0.0f, 1.0f, 0.0f});
         setObj(OBJ_TABBY_SLIME, m);
     }
@@ -379,7 +379,7 @@ void ShowcaseScene::update(const FrameInput& input, f32 dt) {
 
     const f32 moveSpeed = 1.6f * dt;
     const glm::vec3 forward{std::sin(m_yaw), 0.0f, std::cos(m_yaw)};
-    const glm::vec3 right{std::cos(m_yaw), 0.0f, -std::sin(m_yaw)};
+    const glm::vec3 right{-std::cos(m_yaw), 0.0f, std::sin(m_yaw)};
     if (input.keyW) m_target += forward * moveSpeed;
     if (input.keyS) m_target -= forward * moveSpeed;
     if (input.keyD) m_target += right * moveSpeed;

@@ -561,7 +561,8 @@ bool VulkanContext::createFrameSync() {
 bool VulkanContext::drawFrame(
     Window&                      window,
     const RenderCallback&        renderCallback,
-    const std::filesystem::path* screenshotOutPath
+    const std::filesystem::path* screenshotOutPath,
+    const RenderCallback&        prePassCallback
 ) {
     if (window.isMinimized()) return true;
 
@@ -613,6 +614,11 @@ bool VulkanContext::drawFrame(
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &beginInfo);
+
+    // Optional pre-pass (e.g., Cascaded Shadow Maps) recorded before main swapchain render pass
+    if (prePassCallback) {
+        prePassCallback(cmd, m_currentFrame, extent);
+    }
 
     // Transition Color UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL & Depth UNDEFINED -> DEPTH_ATTACHMENT_OPTIMAL
     std::array<VkImageMemoryBarrier2, 2> preBarriers{};

@@ -124,11 +124,20 @@ bool RanchWorld::init(
             jm.value("topper_coverage", 0.75f),
             jm.value("topper_depth_strength", 0.5f),
         };
+        const f32 matMode = jm.value("is_window", false)
+            ? 2.0f
+            : (jm.value("is_recolor", false) ? 1.0f : 0.0f);
         m.flags = {
             jm.value("is_triplanar", false) ? 1.0f : 0.0f,
             jm.value("is_topper_only", false) ? 1.0f : 0.0f,
             jm.value("alpha_cutoff", 0.0f),
-            0.0f,
+            matMode,
+        };
+        m.extraFlags = {
+            jm.value("use_mesh_uvs", false) ? 1.0f : 0.0f,
+            jm.value("has_topper", false) ? 1.0f : 0.0f,
+            jm.value("ao_uv1", false) ? 1.0f : 0.0f,
+            jm.value("override_uv1", false) ? 1.0f : 0.0f,
         };
 
         m.primaryTexIdx      = resolveTex(jm.value("primary_tex", ""),      heap.whiteTextureIndex());
@@ -137,6 +146,21 @@ bool RanchWorld::init(
         m.topperDetailTexIdx = resolveTex(jm.value("topper_detail_tex", ""),heap.whiteTextureIndex());
         m.noiseTexIdx        = resolveTex(jm.value("noise_tex", ""),        heap.blackTextureIndex());
         m.depthTexIdx        = resolveTex(jm.value("depth_tex", ""),        heap.whiteTextureIndex());
+        m.aoTexIdx           = resolveTex(jm.value("ao_tex", ""),           heap.whiteTextureIndex());
+        m.overrideTexIdx     = resolveTex(jm.value("override_tex", ""),     0u);
+
+        if (jm.contains("recolor_dark") && jm["recolor_dark"].size() == 8) {
+            for (u32 ci = 0; ci < 8; ++ci) {
+                const auto& c = jm["recolor_dark"][ci];
+                m.recolorDark[ci] = {c[0].get<f32>(), c[1].get<f32>(), c[2].get<f32>(), c[3].get<f32>()};
+            }
+        }
+        if (jm.contains("recolor_lit") && jm["recolor_lit"].size() == 8) {
+            for (u32 ci = 0; ci < 8; ++ci) {
+                const auto& c = jm["recolor_lit"][ci];
+                m.recolorLit[ci] = {c[0].get<f32>(), c[1].get<f32>(), c[2].get<f32>(), c[3].get<f32>()};
+            }
+        }
         materials.push_back(m);
     }
 

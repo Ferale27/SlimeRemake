@@ -55,23 +55,28 @@ bool createGraphicsPipeline(
     outPipeline = VK_NULL_HANDLE;
 
     VkShaderModule vertMod = createShaderModule(device, desc.vertSpvPath);
-    VkShaderModule fragMod = createShaderModule(device, desc.fragSpvPath);
-    if (vertMod == VK_NULL_HANDLE || fragMod == VK_NULL_HANDLE) {
+    const bool hasFrag = !desc.fragSpvPath.empty();
+    VkShaderModule fragMod = hasFrag ? createShaderModule(device, desc.fragSpvPath) : VK_NULL_HANDLE;
+    if (vertMod == VK_NULL_HANDLE || (hasFrag && fragMod == VK_NULL_HANDLE)) {
         if (vertMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, vertMod, nullptr);
         if (fragMod != VK_NULL_HANDLE) vkDestroyShaderModule(device, fragMod, nullptr);
         return false;
     }
 
     std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+    u32 stageCount = 1;
     stages[0].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage  = VK_SHADER_STAGE_VERTEX_BIT;
     stages[0].module = vertMod;
     stages[0].pName  = "VSMain";
 
-    stages[1].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[1].stage  = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = fragMod;
-    stages[1].pName  = "PSMain";
+    if (hasFrag) {
+        stages[1].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage  = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fragMod;
+        stages[1].pName  = "PSMain";
+        stageCount = 2;
+    }
 
     // CookedVertex (72 bytes) vertex input layout
     VkVertexInputBindingDescription binding{};
@@ -81,11 +86,26 @@ bool createGraphicsPipeline(
 
     std::vector<VkVertexInputAttributeDescription> attrs;
     switch (desc.vertexInput) {
+        case VertexInputKind::PositionOnly:
+            attrs = {
+                {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(CookedVertex, pos)},
+            };
+            break;
         case VertexInputKind::RanchEnv:
             attrs = {
                 {0, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(CookedVertex, pos)},
                 {1, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(CookedVertex, normal)},
                 {3, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(CookedVertex, uv0)},
+                {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(CookedVertex, color)},
+            };
+            break;
+        case VertexInputKind::RanchWorld:
+            attrs = {
+                {0, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(CookedVertex, pos)},
+                {1, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(CookedVertex, normal)},
+                {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(CookedVertex, tangent)},
+                {3, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(CookedVertex, uv0)},
+                {4, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(CookedVertex, uv1)},
                 {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(CookedVertex, color)},
             };
             break;
@@ -135,11 +155,14 @@ bool createGraphicsPipeline(
     rasterizer.lineWidth   = 1.0f;
     rasterizer.cullMode    = desc.cullMode;
     // True Right-Handed lookAtRH + perspectiveRH_ZO + proj[1][1] *= -1.0f maps RH CCW meshes to CCW in Vulkan's Y-down framebuffer.
-    rasterizer.frontFace   = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rasterizer.frontFace               = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rasterizer.depthBiasEnable         = desc.depthBiasEnable ? VK_TRUE : VK_FALSE;
+    rasterizer.depthBiasConstantFactor = desc.depthBiasConstant;
+    rasterizer.depthBiasSlopeFactor    = desc.depthBiasSlope;
 
     VkPipelineMultisampleStateCreateInfo multisampling{};
     multisampling.sType                = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    multisampling.rasterizationSamples = desc.samples;
 
     VkPipelineDepthStencilStateCreateInfo depthStencil{};
     depthStencil.sType            = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -160,14 +183,24 @@ bool createGraphicsPipeline(
         colorBlendAtt.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         colorBlendAtt.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         colorBlendAtt.alphaBlendOp        = VK_BLEND_OP_ADD;
+    } else if (desc.blendMode == BlendMode::Additive) {
+        colorBlendAtt.blendEnable         = VK_TRUE;
+        colorBlendAtt.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAtt.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAtt.colorBlendOp        = VK_BLEND_OP_ADD;
+        colorBlendAtt.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAtt.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAtt.alphaBlendOp        = VK_BLEND_OP_ADD;
     } else {
         colorBlendAtt.blendEnable = VK_FALSE;
     }
 
+    const bool hasColor = (desc.colorFormat != VK_FORMAT_UNDEFINED);
+
     VkPipelineColorBlendStateCreateInfo colorBlending{};
     colorBlending.sType           = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    colorBlending.attachmentCount = 1;
-    colorBlending.pAttachments    = &colorBlendAtt;
+    colorBlending.attachmentCount = hasColor ? 1u : 0u;
+    colorBlending.pAttachments    = hasColor ? &colorBlendAtt : nullptr;
 
     std::array<VkDynamicState, 2> dynamicStates = {
         VK_DYNAMIC_STATE_VIEWPORT,
@@ -180,14 +213,14 @@ bool createGraphicsPipeline(
 
     VkPipelineRenderingCreateInfo renderingInfo{};
     renderingInfo.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    renderingInfo.colorAttachmentCount    = 1;
-    renderingInfo.pColorAttachmentFormats = &desc.colorFormat;
+    renderingInfo.colorAttachmentCount    = hasColor ? 1u : 0u;
+    renderingInfo.pColorAttachmentFormats = hasColor ? &desc.colorFormat : nullptr;
     renderingInfo.depthAttachmentFormat   = desc.depthFormat;
 
     VkGraphicsPipelineCreateInfo pipeInfo{};
     pipeInfo.sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     pipeInfo.pNext               = &renderingInfo;
-    pipeInfo.stageCount          = static_cast<u32>(stages.size());
+    pipeInfo.stageCount          = stageCount;
     pipeInfo.pStages             = stages.data();
     pipeInfo.pVertexInputState   = &vertexInput;
     pipeInfo.pInputAssemblyState = &inputAssembly;
@@ -202,7 +235,9 @@ bool createGraphicsPipeline(
     const VkResult res = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &outPipeline);
 
     vkDestroyShaderModule(device, vertMod, nullptr);
-    vkDestroyShaderModule(device, fragMod, nullptr);
+    if (fragMod != VK_NULL_HANDLE) {
+        vkDestroyShaderModule(device, fragMod, nullptr);
+    }
 
     if (res != VK_SUCCESS) {
         log::error("vkCreateGraphicsPipelines failed (VkResult={})", static_cast<i32>(res));

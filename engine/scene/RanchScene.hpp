@@ -8,6 +8,7 @@
 #include "physics/PhysicsWorld.hpp"
 #include "rhi/BindlessHeap.hpp"
 #include "rhi/Buffer.hpp"
+#include "rhi/PostProcess.hpp"
 #include "rhi/VulkanContext.hpp"
 #include "sim/SlimeECS.hpp"
 #include "world/RanchWorld.hpp"
@@ -44,12 +45,24 @@ public:
     void shutdown(VulkanContext& vk);
 
     void update(Window& window, const FrameInput& input, f32 dt);
+    [[nodiscard]] bool ensurePostSize(VulkanContext& vk, VkExtent2D extent);
+    void renderShadowPass(VkCommandBuffer cmd, u32 frameIndex, VkExtent2D extent);
     void render(VkCommandBuffer cmd, u32 frameIndex, VkExtent2D extent);
 
     [[nodiscard]] u32 slimeCount() const noexcept { return m_slimes.count; }
+    [[nodiscard]] u32 visibleSlimeCount() const noexcept { return m_pinkCount + m_tabbyCount; }
+    [[nodiscard]] u32 visibleFaceCount() const noexcept { return m_pinkNearCount + m_tabbyNearCount; }
     [[nodiscard]] f32 lastSolverMs() const noexcept { return m_lastSolverMs; }
 
 private:
+    static constexpr u32 SHADOW_CASCADES = 3;
+    static constexpr u32 SHADOW_MAP_SIZE = 2048;
+
+    struct alignas(16) ShadowUniformsGpu {
+        glm::mat4 lightViewProj[SHADOW_CASCADES]{glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f)};
+        glm::vec4 cascadeSplits{18.0f, 55.0f, 150.0f, static_cast<f32>(SHADOW_MAP_SIZE)};
+        glm::vec4 shadowParams{1.0f, 0.045f, 0.0005f, 130.0f}; // strength, normalBias, depthBias, fadeStart
+    };
     struct alignas(16) SceneUniformsGpu {
         glm::mat4 viewProj{1.0f};
         glm::mat4 invViewProj{1.0f};
@@ -71,6 +84,7 @@ private:
 
     struct PerFrameGpu {
         GpuBuffer       sceneUbo;
+        GpuBuffer       shadowUbo;
         GpuBuffer       dummyObjSsbo;
         GpuBuffer       slimeBodySsbo;
         GpuBuffer       slimeFaceSsbo;
@@ -80,10 +94,13 @@ private:
     };
 
     void spawnSlimeBatch(u32 targetTotalCount);
+    [[nodiscard]] bool createShadowResources(VulkanContext& vk);
+    void destroyShadowResources(VulkanContext& vk);
     [[nodiscard]] bool createDescriptorsAndBuffers(VulkanContext& vk);
     [[nodiscard]] bool createPipelines(VulkanContext& vk, const std::filesystem::path& shadersDir);
 
     BindlessHeap     m_bindless;
+    PostProcess      m_postProcess;
     RanchWorld       m_ranchWorld;
     PhysicsWorld     m_physics;
     PlayerController m_player;
@@ -103,16 +120,27 @@ private:
     std::vector<SlimeFaceMaterialGpu> m_slimeFaceMats; // 0 = PinkEyes, 1 = PinkMouth, 2 = TabbyEyes, 3 = TabbyMouth
     RanchLightingData                 m_lighting;
 
-    // CPU staging for compact Pink-then-Tabby instance upload
+    // CPU staging for frustum-culled Pink(Near|Far)-then-Tabby(Near|Far) instance upload
     std::vector<SlimeInstanceGpu> m_packedInstances;
-    u32                           m_pinkCount  = 0;
-    u32                           m_tabbyCount = 0;
+    u32                           m_pinkCount      = 0;
+    u32                           m_pinkNearCount  = 0;
+    u32                           m_tabbyCount     = 0;
+    u32                           m_tabbyNearCount = 0;
+
+    // Cascaded Shadow Map resources (3 x 2048x2048 D32_SFLOAT)
+    VkImage                              m_shadowImage     = VK_NULL_HANDLE;
+    VmaAllocation                        m_shadowAlloc     = nullptr;
+    VkImageView                          m_shadowArrayView = VK_NULL_HANDLE;
+    std::array<VkImageView, SHADOW_CASCADES> m_shadowLayerViews{};
+    VkSampler                            m_shadowSampler   = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout                                        m_sceneSetLayout = VK_NULL_HANDLE;
     VkDescriptorPool                                             m_scenePool      = VK_NULL_HANDLE;
     std::array<PerFrameGpu, VulkanContext::MAX_FRAMES_IN_FLIGHT> m_frameGpu{};
     VkPipelineLayout                                             m_pipelineLayout = VK_NULL_HANDLE;
 
+    VkPipeline m_shadowRanchPipeline    = VK_NULL_HANDLE;
+    VkPipeline m_shadowSlimePipeline    = VK_NULL_HANDLE;
     VkPipeline m_skyPipeline            = VK_NULL_HANDLE;
     VkPipeline m_ranchWorldPipeline     = VK_NULL_HANDLE;
     VkPipeline m_slimeBodyInstPipeline  = VK_NULL_HANDLE;

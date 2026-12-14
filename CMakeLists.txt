@@ -94,6 +94,7 @@ set(SLIME_ENGINE_SOURCES
     engine/rhi/Texture.cpp
     engine/rhi/BindlessHeap.cpp
     engine/rhi/Pipeline.cpp
+    engine/rhi/PostProcess.cpp
     engine/assets/MeshLoader.cpp
     engine/assets/MaterialLoader.cpp
     engine/world/RanchWorld.cpp
@@ -115,6 +116,7 @@ set(SLIME_ENGINE_HEADERS
     engine/rhi/Texture.hpp
     engine/rhi/BindlessHeap.hpp
     engine/rhi/Pipeline.hpp
+    engine/rhi/PostProcess.hpp
     engine/assets/MeshLoader.hpp
     engine/assets/MaterialLoader.hpp
     engine/world/RanchWorld.hpp

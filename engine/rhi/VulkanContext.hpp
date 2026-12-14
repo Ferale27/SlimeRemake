@@ -41,7 +41,8 @@ public:
     [[nodiscard]] bool drawFrame(
         Window&                      window,
         const RenderCallback&        renderCallback,
-        const std::filesystem::path* screenshotOutPath = nullptr
+        const std::filesystem::path* screenshotOutPath = nullptr,
+        const RenderCallback&        prePassCallback   = {}
     );
 
     [[nodiscard]] bool immediateSubmit(const std::function<void(VkCommandBuffer)>& recordFn);

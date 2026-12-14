@@ -32,17 +32,20 @@ struct alignas(16) RanchMatGpu {
     glm::vec4 rampLower{0.3098f, 0.4078f, 0.3922f, 1.0f};
     glm::vec4 scales0{1.0f, 1.0f, 0.25f, 0.2f};   // primaryX, primaryY, topperMain, topperDetail
     glm::vec4 scales1{0.2f, 0.25f, 0.75f, 0.5f};  // noise, depth, topperCoverage, depthStrength
-    glm::vec4 flags{0.0f, 0.0f, 0.0f, 0.0f};      // isTriplanar, isTopperOnly, alphaCutoff, 0
-    u32       primaryTexIdx      = 0;
+    glm::vec4 flags{0.0f, 0.0f, 0.0f, 0.0f};      // isTriplanar, isTopperOnly, alphaCutoff, isRecolor
+    glm::vec4 extraFlags{0.0f, 0.0f, 0.0f, 0.0f}; // useMeshUVs, hasTopper, aoUV1, overrideUV1
+    u32       primaryTexIdx      = 0;             // or _ColorMask when isRecolor
     u32       detailTexIdx       = 0;
     u32       topperMainTexIdx   = 0;
     u32       topperDetailTexIdx = 0;
     u32       noiseTexIdx        = 0;
     u32       depthTexIdx        = 0;
-    u32       pad0               = 0;
-    u32       pad1               = 0;
+    u32       aoTexIdx           = 0;
+    u32       overrideTexIdx     = 0;
+    glm::vec4 recolorDark[8]{};
+    glm::vec4 recolorLit[8]{};
 };
-static_assert(sizeof(RanchMatGpu) == 128);
+static_assert(sizeof(RanchMatGpu) == 400);
 
 class RanchWorld {
 public:

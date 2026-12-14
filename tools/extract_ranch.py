@@ -51,8 +51,6 @@ SKIP_NAME_KEYWORDS = (
     "airnet",
     "corralbarrier",
     "_proxy",
-    "ranchglass",
-    "houseglass",
     "trigger",
     "fx_",
 )
@@ -154,6 +152,9 @@ def extract_material_entry(
     low_sh = shader_name.lower()
     is_triplanar = "triplanar" in low_sh
     is_topper_only = "topper only" in low_sh
+    is_recolor = shader_name.startswith("SR/Actor/Recolor")
+    is_window = "ranchwindow" in low_sh
+    use_mesh_uvs = floats.get("_UseMeshUVs", 0.0) > 0.5
 
     # Pick main albedo / topper / detail / noise slots cleanly across Unity shader types
     primary_slot = (
@@ -161,6 +162,7 @@ def extract_material_entry(
         or texs.get("_MainTex")
         or texs.get("_Albedo")
         or texs.get("_PrimaryLowerTex")
+        or texs.get("_MatCap")
         or texs.get("_ColorRamp")
     )
     detail_slot = texs.get("_DetailTex") or texs.get("_BumpMap")
@@ -169,6 +171,19 @@ def extract_material_entry(
     noise_slot = texs.get("_DetailNoiseMask")
     depth_slot = texs.get("_TopperDepth") or texs.get("_Depth")
 
+    # SR/Actor/Recolor x8 & SR/RanchWindow textures
+    color_mask_slot = texs.get("_ColorMask")
+    ao_slot = texs.get("_AmbientOcclusion")
+    override_slot = texs.get("_Override")
+    paint_slot = texs.get("_PaintStrokes")
+    normal_slot = texs.get("_Normal")
+    glow_ramp_slot = texs.get("_GlowRamp")
+    win_interior_slot = texs.get("_Interior")
+    win_edges_slot = texs.get("_InteriorShadow")
+    win_matcap_slot = texs.get("_MatCap")
+    win_furniture_slot = texs.get("_IneriorFurniture") or texs.get("_InteriorFurniture")
+    win_depth_slot = texs.get("_InteriorDepth")
+
     alpha_cutoff = 0.0
     if any(k in low_sh for k in ("leaves", "grassuv", "alphatest", "cutout")):
         alpha_cutoff = floats.get("_Cutoff", 0.45)
@@ -176,36 +191,75 @@ def extract_material_entry(
             alpha_cutoff = 0.45
 
     base_color = colors.get("_Color", [1.0, 1.0, 1.0, 1.0])
-    # SR/Actor/Recolor x8 uses _Color00/_Color10 if _Color is white
-    if shader_name.startswith("SR/Actor/Recolor") and "_Color00" in colors:
-        c0 = np.array(colors.get("_Color00", base_color)[:3])
-        c1 = np.array(colors.get("_Color10", base_color)[:3])
-        avg = 0.5 * (c0 + c1)
-        base_color = [round(float(avg[0]), 5), round(float(avg[1]), 5), round(float(avg[2]), 5), 1.0]
+    recolor_dark: list[list[float]] = []
+    recolor_lit: list[list[float]] = []
+    if is_recolor:
+        for ci in range(8):
+            c0 = colors.get(f"_Color{ci}0", [0.5, 0.5, 0.5, 1.0])
+            c1 = colors.get(f"_Color{ci}1", c0)
+            recolor_dark.append(c0)
+            recolor_lit.append(c1)
+
+    topper_cov = floats.get("_TopperCoverage", 0.75 if topper_main else 0.0)
+    has_topper = bool(topper_main) and (is_topper_only or topper_cov > 0.001)
+
+    if is_recolor:
+        p_tex = color_mask_slot["file"] if color_mask_slot else ""
+        d_tex = normal_slot["file"] if normal_slot else ""
+        tm_tex = paint_slot["file"] if paint_slot else ""
+        td_tex = glow_ramp_slot["file"] if glow_ramp_slot else ""
+        tm_scale = paint_slot["scale"] if paint_slot else [0.12, 0.12]
+        td_scale = normal_slot["scale"] if normal_slot else [0.25, 0.25]
+    elif is_window:
+        p_tex = win_interior_slot["file"] if win_interior_slot else ""
+        d_tex = win_edges_slot["file"] if win_edges_slot else ""
+        tm_tex = win_matcap_slot["file"] if win_matcap_slot else ""
+        td_tex = win_furniture_slot["file"] if win_furniture_slot else ""
+        tm_scale = [1.0, 1.0]
+        td_scale = [1.0, 1.0]
+        if win_depth_slot:
+            depth_slot = win_depth_slot
+    else:
+        p_tex = primary_slot["file"] if primary_slot else ""
+        d_tex = detail_slot["file"] if detail_slot else ""
+        tm_tex = topper_main["file"] if topper_main else ""
+        td_tex = topper_detail["file"] if topper_detail else ""
+        tm_scale = topper_main["scale"] if topper_main else [0.25, 0.25]
+        td_scale = topper_detail["scale"] if topper_detail else [0.2, 0.2]
 
     return {
         "name": mat_obj.m_Name or "UnnamedMat",
         "shader": shader_name,
         "is_triplanar": is_triplanar,
         "is_topper_only": is_topper_only,
+        "is_recolor": is_recolor,
+        "is_window": is_window,
+        "use_mesh_uvs": use_mesh_uvs,
+        "has_topper": has_topper,
         "alpha_cutoff": alpha_cutoff,
         "base_color": base_color,
         "ramp_upper": colors.get("_RampUpper", [0.6324, 0.5379, 0.3348, 1.0]),
         "ramp_lower": colors.get("_SeaLevelRampLower", [0.3098, 0.4078, 0.3922, 1.0]),
-        "topper_coverage": floats.get("_TopperCoverage", 0.75),
+        "topper_coverage": topper_cov,
         "topper_depth_strength": floats.get("_TopperDepthStrength", 0.5),
-        "primary_tex": primary_slot["file"] if primary_slot else "",
+        "primary_tex": p_tex,
         "primary_scale": primary_slot["scale"] if primary_slot else [1.0, 1.0],
-        "detail_tex": detail_slot["file"] if detail_slot else "",
+        "detail_tex": d_tex,
         "detail_scale": detail_slot["scale"] if detail_slot else [0.2, 0.2],
-        "topper_main_tex": topper_main["file"] if topper_main else "",
-        "topper_main_scale": topper_main["scale"] if topper_main else [0.25, 0.25],
-        "topper_detail_tex": topper_detail["file"] if topper_detail else "",
-        "topper_detail_scale": topper_detail["scale"] if topper_detail else [0.2, 0.2],
+        "topper_main_tex": tm_tex,
+        "topper_main_scale": tm_scale,
+        "topper_detail_tex": td_tex,
+        "topper_detail_scale": td_scale,
         "noise_tex": noise_slot["file"] if noise_slot else "",
         "noise_scale": noise_slot["scale"] if noise_slot else [0.2, 0.2],
         "depth_tex": depth_slot["file"] if depth_slot else "",
         "depth_scale": depth_slot["scale"] if depth_slot else [0.25, 0.25],
+        "ao_tex": ao_slot["file"] if ao_slot else "",
+        "override_tex": override_slot["file"] if override_slot else "",
+        "ao_uv1": floats.get("_AOUV1", 0.0) > 0.5,
+        "override_uv1": floats.get("_OverrideUV1", 0.0) > 0.5,
+        "recolor_dark": recolor_dark,
+        "recolor_lit": recolor_lit,
     }
 
 

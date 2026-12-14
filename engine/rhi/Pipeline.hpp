@@ -11,13 +11,16 @@ namespace slime {
 enum class BlendMode {
     Opaque,
     PremultipliedAlpha,
+    Additive,
 };
 
 enum class VertexInputKind {
     None,
-    RanchEnv,  // pos(0), normal(1), uv0(3), color(5)
-    SlimeBody, // pos(0), normal(1), uv0(3), uv1(4)
-    SlimeFace, // pos(0), normal(1), tangent(2), uv0(3), color(5)
+    PositionOnly, // pos(0) — depth-only shadow passes
+    RanchEnv,     // pos(0), normal(1), uv0(3), color(5)
+    RanchWorld,   // pos(0), normal(1), uv0(3), uv1(4), color(5)
+    SlimeBody,    // pos(0), normal(1), uv0(3), uv1(4)
+    SlimeFace,    // pos(0), normal(1), tangent(2), uv0(3), color(5)
 };
 
 struct GraphicsPipelineDesc {
@@ -28,10 +31,14 @@ struct GraphicsPipelineDesc {
     VkFormat              depthFormat    = VK_FORMAT_D32_SFLOAT;
     BlendMode             blendMode      = BlendMode::Opaque;
     VertexInputKind       vertexInput    = VertexInputKind::RanchEnv;
-    bool                  depthTest      = true;
-    bool                  depthWrite     = true;
-    VkCompareOp           depthCompare   = VK_COMPARE_OP_LESS_OR_EQUAL;
-    VkCullModeFlags       cullMode       = VK_CULL_MODE_BACK_BIT;
+    bool                  depthTest         = true;
+    bool                  depthWrite        = true;
+    VkCompareOp           depthCompare      = VK_COMPARE_OP_LESS_OR_EQUAL;
+    VkCullModeFlags       cullMode          = VK_CULL_MODE_BACK_BIT;
+    VkSampleCountFlagBits samples           = VK_SAMPLE_COUNT_1_BIT;
+    bool                  depthBiasEnable   = false;
+    f32                   depthBiasConstant = 0.0f;
+    f32                   depthBiasSlope    = 0.0f;
 };
 
 [[nodiscard]] bool createGraphicsPipeline(

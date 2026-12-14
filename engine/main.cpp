@@ -155,6 +155,10 @@ int main(int argc, char** argv) {
             shotPtr  = &shotPath;
         }
 
+        if (!phase2Viewer) {
+            (void)ranchScene.ensurePostSize(vk, vk.swapchainExtent());
+        }
+
         if (!vk.drawFrame(
                 window,
                 [&](VkCommandBuffer cmd, slime::u32 frameIdx, VkExtent2D extent) {
@@ -164,7 +168,12 @@ int main(int argc, char** argv) {
                         ranchScene.render(cmd, frameIdx, extent);
                     }
                 },
-                shotPtr)) {
+                shotPtr,
+                [&](VkCommandBuffer cmd, slime::u32 frameIdx, VkExtent2D extent) {
+                    if (!phase2Viewer) {
+                        ranchScene.renderShadowPass(cmd, frameIdx, extent);
+                    }
+                })) {
             renderOk = false;
             break;
         }

@@ -24,6 +24,17 @@ class VulkanContext {
 public:
     static constexpr u32      MAX_FRAMES_IN_FLIGHT = 2;
     static constexpr VkFormat DEPTH_FORMAT         = VK_FORMAT_D32_SFLOAT;
+    static constexpr u32      GPU_TIMESTAMP_COUNT  = 6;
+
+    struct GpuTimingStats {
+        f64 csmMs       = 0.0;
+        f64 mainHdrMs   = 0.0;
+        f64 gtaoMs      = 0.0;
+        f64 bloomMs     = 0.0;
+        f64 compositeMs = 0.0;
+        f64 totalMs     = 0.0;
+        u64 sampleCount = 0;
+    };
 
     using RenderCallback = std::function<void(VkCommandBuffer cmd, u32 frameIndex, VkExtent2D extent)>;
 
@@ -60,6 +71,10 @@ public:
         return m_validationWarnings.load(std::memory_order_relaxed);
     }
     [[nodiscard]] const std::string& gpuName() const noexcept { return m_gpuName; }
+    [[nodiscard]] bool samplerAnisotropyEnabled() const noexcept { return m_samplerAnisotropy; }
+    [[nodiscard]] f32  maxSamplerAnisotropy() const noexcept { return m_maxSamplerAnisotropy; }
+    [[nodiscard]] const GpuTimingStats& gpuTimingStats() const noexcept { return m_gpuStats; }
+    void writeGpuTimestamp(VkCommandBuffer cmd, u32 frameIndex, u32 slot, VkPipelineStageFlagBits2 stage = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) const noexcept;
 
 private:
     struct FrameSync {
@@ -67,6 +82,8 @@ private:
         VkCommandBuffer commandBuffer           = VK_NULL_HANDLE;
         VkSemaphore     imageAvailableSemaphore = VK_NULL_HANDLE;
         VkFence         inFlightFence           = VK_NULL_HANDLE;
+        VkQueryPool     timestampPool           = VK_NULL_HANDLE;
+        bool            hasTimestamps           = false;
     };
 
     [[nodiscard]] bool createInstance(const Window& window, bool enableValidation);
@@ -110,8 +127,12 @@ private:
     std::array<FrameSync, MAX_FRAMES_IN_FLIGHT> m_frames{};
     u32                                         m_currentFrame = 0;
 
-    bool             m_validationEnabled = false;
+    bool             m_validationEnabled    = false;
+    bool             m_samplerAnisotropy    = false;
+    f32              m_maxSamplerAnisotropy = 1.0f;
     std::string      m_gpuName;
+    f32              m_timestampPeriodNs = 0.0f;
+    GpuTimingStats   m_gpuStats{};
     std::atomic<u32> m_validationErrors{0};
     std::atomic<u32> m_validationWarnings{0};
 };

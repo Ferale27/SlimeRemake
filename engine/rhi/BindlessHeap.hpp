@@ -29,7 +29,12 @@ public:
     [[nodiscard]] bool init(VulkanContext& vk);
     void shutdown(VulkanContext& vk);
 
-    [[nodiscard]] u32 loadTexture(VulkanContext& vk, const std::filesystem::path& path, bool generateMipmaps = true);
+    [[nodiscard]] u32 loadTexture(
+        VulkanContext&               vk,
+        const std::filesystem::path& path,
+        bool                         generateMipmaps      = true,
+        f32                          alphaCoverageCutoff  = 0.0f
+    );
     [[nodiscard]] u32 whiteTextureIndex() const noexcept { return m_whiteTexIndex; }
     [[nodiscard]] u32 blackTextureIndex() const noexcept { return m_blackTexIndex; }
 

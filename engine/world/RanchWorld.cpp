@@ -33,9 +33,11 @@ struct SmeshHeaderDisk {
 #pragma pack(pop)
 
 struct SubmeshSlice {
-    u32 firstIndex   = 0;
-    u32 indexCount   = 0;
-    i32 vertexOffset = 0;
+    u32       firstIndex   = 0;
+    u32       indexCount   = 0;
+    i32       vertexOffset = 0;
+    glm::vec3 localCenter{0.0f};
+    f32       localRadius  = 1.0f;
 };
 
 bool readSmeshPayload(
@@ -89,9 +91,9 @@ bool RanchWorld::init(
         mf >> matsJson;
     }
 
-    auto resolveTex = [&](const std::string& rel, u32 fallback) -> u32 {
+    auto resolveTex = [&](const std::string& rel, u32 fallback, f32 alphaCutoff = 0.0f) -> u32 {
         if (rel.empty()) return fallback;
-        return heap.loadTexture(vk, ranchCookedRoot / rel, true);
+        return heap.loadTexture(vk, ranchCookedRoot / rel, true, alphaCutoff);
     };
 
     std::vector<RanchMatGpu> materials;
@@ -107,10 +109,15 @@ bool RanchWorld::init(
         m.rampLower = readV4("ramp_lower", m.rampLower);
 
         const auto& ps = jm.contains("primary_scale") ? jm["primary_scale"] : json::array({1.0f, 1.0f});
+        const auto& detS = jm.contains("detail_scale") ? jm["detail_scale"] : json::array({0.2f, 0.2f});
         const auto& ts = jm.contains("topper_main_scale") ? jm["topper_main_scale"] : json::array({0.25f, 0.25f});
         const auto& td = jm.contains("topper_detail_scale") ? jm["topper_detail_scale"] : json::array({0.2f, 0.2f});
         const auto& ns = jm.contains("noise_scale") ? jm["noise_scale"] : json::array({0.2f, 0.2f});
         const auto& ds = jm.contains("depth_scale") ? jm["depth_scale"] : json::array({0.25f, 0.25f});
+
+        // Pack real detail_scale into unused rampUpper.w / rampLower.w (keeps RanchMatGpu == 400 bytes)
+        m.rampUpper.w = detS[0].get<f32>();
+        m.rampLower.w = (detS.size() > 1) ? detS[1].get<f32>() : detS[0].get<f32>();
 
         m.scales0 = {
             ps[0].get<f32>(),
@@ -124,13 +131,20 @@ bool RanchWorld::init(
             jm.value("topper_coverage", 0.75f),
             jm.value("topper_depth_strength", 0.5f),
         };
-        const f32 matMode = jm.value("is_window", false)
-            ? 2.0f
-            : (jm.value("is_recolor", false) ? 1.0f : 0.0f);
+        const std::string shaderName = jm.value("shader", "");
+        const bool isLeaves  = shaderName.find("Leaves")  != std::string::npos;
+        const bool isGrassUV = shaderName.find("GrassUV") != std::string::npos;
+        f32 matMode = 0.0f;
+        if (jm.value("is_window", false))       matMode = 2.0f;
+        else if (jm.value("is_recolor", false)) matMode = 1.0f;
+        else if (isLeaves)                      matMode = 3.0f;
+        else if (isGrassUV)                     matMode = 4.0f;
+
+        const f32 alphaCutoff = jm.value("alpha_cutoff", 0.0f);
         m.flags = {
             jm.value("is_triplanar", false) ? 1.0f : 0.0f,
             jm.value("is_topper_only", false) ? 1.0f : 0.0f,
-            jm.value("alpha_cutoff", 0.0f),
+            alphaCutoff,
             matMode,
         };
         m.extraFlags = {
@@ -140,7 +154,7 @@ bool RanchWorld::init(
             jm.value("override_uv1", false) ? 1.0f : 0.0f,
         };
 
-        m.primaryTexIdx      = resolveTex(jm.value("primary_tex", ""),      heap.whiteTextureIndex());
+        m.primaryTexIdx      = resolveTex(jm.value("primary_tex", ""),      heap.whiteTextureIndex(), alphaCutoff);
         m.detailTexIdx       = resolveTex(jm.value("detail_tex", ""),       heap.whiteTextureIndex());
         m.topperMainTexIdx   = resolveTex(jm.value("topper_main_tex", ""),  heap.whiteTextureIndex());
         m.topperDetailTexIdx = resolveTex(jm.value("topper_detail_tex", ""),heap.whiteTextureIndex());
@@ -220,19 +234,36 @@ bool RanchWorld::init(
 
         meshSlices[mi].reserve(submeshes.size());
         for (const auto& sm : submeshes) {
+            glm::vec3 bMin( 1e30f);
+            glm::vec3 bMax(-1e30f);
+            const u32 iEnd = std::min(sm.indexOffset + sm.indexCount, static_cast<u32>(indices.size()));
+            for (u32 k = sm.indexOffset; k < iEnd; ++k) {
+                const u32 vi = indices[k];
+                if (vi < verts.size()) {
+                    const glm::vec3 p(verts[vi].pos[0], verts[vi].pos[1], verts[vi].pos[2]);
+                    bMin = glm::min(bMin, p);
+                    bMax = glm::max(bMax, p);
+                }
+            }
+            const glm::vec3 center = (bMin.x <= bMax.x) ? ((bMin + bMax) * 0.5f) : glm::vec3(0.0f);
+            const f32       radius = (bMin.x <= bMax.x) ? (glm::length(bMax - center) + 0.25f) : 10.0f;
             meshSlices[mi].push_back({
                 baseIndex + sm.indexOffset,
                 sm.indexCount,
                 baseVertex,
+                center,
+                radius,
             });
         }
     }
 
-    // 3. Build Multi-Draw Indirect commands + GPU Instance table
+    // 3. Build Multi-Draw Indirect commands + GPU Instance table + World Bounding Spheres
     const auto& jsonInstances = instJson["instances"];
-    std::vector<VkDrawIndexedIndirectCommand> indirectCmds;
-    std::vector<RanchInstanceGpu>             gpuInstances;
-    indirectCmds.reserve(jsonInstances.size());
+    m_allIndirectCmds.clear();
+    m_worldSpheres.clear();
+    std::vector<RanchInstanceGpu> gpuInstances;
+    m_allIndirectCmds.reserve(jsonInstances.size());
+    m_worldSpheres.reserve(jsonInstances.size());
     gpuInstances.reserve(jsonInstances.size());
 
     for (const auto& ji : jsonInstances) {
@@ -252,7 +283,7 @@ bool RanchWorld::init(
         }
         const glm::mat4 model = glm::make_mat4(rawMat);
 
-        const u32 drawIdx = static_cast<u32>(indirectCmds.size());
+        const u32 drawIdx = static_cast<u32>(m_allIndirectCmds.size());
 
         VkDrawIndexedIndirectCommand cmd{};
         cmd.indexCount    = slice.indexCount;
@@ -260,7 +291,15 @@ bool RanchWorld::init(
         cmd.firstIndex    = slice.firstIndex;
         cmd.vertexOffset  = slice.vertexOffset;
         cmd.firstInstance = drawIdx;
-        indirectCmds.push_back(cmd);
+        m_allIndirectCmds.push_back(cmd);
+
+        // Compute world-space bounding sphere from submesh local sphere + model max axis scale
+        const glm::vec3 worldCenter = glm::vec3(model * glm::vec4(slice.localCenter, 1.0f));
+        const f32 sx = glm::length(glm::vec3(model[0]));
+        const f32 sy = glm::length(glm::vec3(model[1]));
+        const f32 sz = glm::length(glm::vec3(model[2]));
+        const f32 worldRadius = slice.localRadius * std::max({sx, sy, sz, 0.01f});
+        m_worldSpheres.emplace_back(worldCenter, worldRadius);
 
         RanchInstanceGpu inst{};
         inst.model     = model;
@@ -269,51 +308,97 @@ bool RanchWorld::init(
         gpuInstances.push_back(inst);
     }
 
-    m_drawCount = static_cast<u32>(indirectCmds.size());
+    m_drawCount = static_cast<u32>(m_allIndirectCmds.size());
     if (m_drawCount == 0) {
         log::error("RanchWorld: 0 drawable instances");
         return false;
     }
 
-    // 4. Upload Megabuffer, Indirect Commands, Instances, and Materials to device-local GPU memory
-    const bool ok =
+    // 4. Upload Megabuffer, Instances, and Materials to device-local GPU memory
+    //    Create per-frame host-visible indirect buffers for frustum-culled Main + 3 CSM passes
+    const VkDeviceSize indirectBytes = static_cast<VkDeviceSize>(m_drawCount) * PASS_COUNT * sizeof(VkDrawIndexedIndirectCommand);
+    bool ok =
         uploadToDeviceBuffer(vk, megaVertices.data(), megaVertices.size() * sizeof(CookedVertex),
                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, m_megaVertexBuffer) &&
         uploadToDeviceBuffer(vk, megaIndices.data(), megaIndices.size() * sizeof(u32),
                              VK_BUFFER_USAGE_INDEX_BUFFER_BIT, m_megaIndexBuffer) &&
-        uploadToDeviceBuffer(vk, indirectCmds.data(), indirectCmds.size() * sizeof(VkDrawIndexedIndirectCommand),
-                             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, m_indirectBuffer) &&
         uploadToDeviceBuffer(vk, gpuInstances.data(), gpuInstances.size() * sizeof(RanchInstanceGpu),
                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, m_instancesBuffer) &&
         uploadToDeviceBuffer(vk, materials.data(), materials.size() * sizeof(RanchMatGpu),
                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, m_materialsBuffer);
+
+    for (u32 f = 0; f < MAX_FRAMES && ok; ++f) {
+        ok = createGpuBuffer(vk, indirectBytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, true, m_indirectBuffers[f]);
+        if (ok) {
+            for (u32 p = 0; p < PASS_COUNT; ++p) {
+                auto* dst = static_cast<VkDrawIndexedIndirectCommand*>(m_indirectBuffers[f].mappedPtr) + (p * m_drawCount);
+                std::memcpy(dst, m_allIndirectCmds.data(), m_drawCount * sizeof(VkDrawIndexedIndirectCommand));
+                m_visibleCounts[f][p] = m_drawCount;
+            }
+        }
+    }
 
     if (!ok) {
         shutdown(vk);
         return false;
     }
 
-    log::info("RanchWorld Megabuffer ready: {} verts, {} tris, {} materials, {} indirect draws (single Multi-Draw Indirect call!)",
+    log::info("RanchWorld Megabuffer ready: {} verts, {} tris, {} materials, {} indirect draws (Frustum+CSM Culled MDI!)",
               megaVertices.size(), megaIndices.size() / 3, materials.size(), m_drawCount);
     return true;
 }
 
-void RanchWorld::drawIndirect(VkCommandBuffer cmd) const {
-    if (m_drawCount == 0) return;
+void RanchWorld::cullAndUpload(u32 frameIndex, u32 passSlot, const std::array<glm::vec4, 6>& planes) noexcept {
+    if (m_drawCount == 0 || frameIndex >= MAX_FRAMES || passSlot >= PASS_COUNT) return;
+    auto* dst = static_cast<VkDrawIndexedIndirectCommand*>(m_indirectBuffers[frameIndex].mappedPtr)
+                + (static_cast<usize>(passSlot) * m_drawCount);
+
+    const glm::vec4 p0 = planes[0];
+    const glm::vec4 p1 = planes[1];
+    const glm::vec4 p2 = planes[2];
+    const glm::vec4 p3 = planes[3];
+    const glm::vec4 p4 = planes[4];
+    const glm::vec4 p5 = planes[5];
+
+    u32 vis = 0;
+    const glm::vec4* spheres = m_worldSpheres.data();
+    const VkDrawIndexedIndirectCommand* cmds = m_allIndirectCmds.data();
+    for (u32 i = 0; i < m_drawCount; ++i) {
+        const glm::vec4 s = spheres[i];
+        const f32 negR = -s.w;
+        if (p0.x * s.x + p0.y * s.y + p0.z * s.z + p0.w < negR) continue;
+        if (p1.x * s.x + p1.y * s.y + p1.z * s.z + p1.w < negR) continue;
+        if (p2.x * s.x + p2.y * s.y + p2.z * s.z + p2.w < negR) continue;
+        if (p3.x * s.x + p3.y * s.y + p3.z * s.z + p3.w < negR) continue;
+        if (p4.x * s.x + p4.y * s.y + p4.z * s.z + p4.w < negR) continue;
+        if (p5.x * s.x + p5.y * s.y + p5.z * s.z + p5.w < negR) continue;
+        dst[vis++] = cmds[i];
+    }
+    m_visibleCounts[frameIndex][passSlot] = vis;
+}
+
+void RanchWorld::drawIndirect(VkCommandBuffer cmd, u32 frameIndex, u32 passSlot) const {
+    const u32 count = (frameIndex < MAX_FRAMES && passSlot < PASS_COUNT) ? m_visibleCounts[frameIndex][passSlot] : 0u;
+    if (count == 0) return;
     const VkBuffer     vb     = m_megaVertexBuffer.buffer;
     const VkDeviceSize offset = 0;
+    const VkDeviceSize indOff = static_cast<VkDeviceSize>(passSlot) * m_drawCount * sizeof(VkDrawIndexedIndirectCommand);
     vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &offset);
     vkCmdBindIndexBuffer(cmd, m_megaIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexedIndirect(cmd, m_indirectBuffer.buffer, 0, m_drawCount, sizeof(VkDrawIndexedIndirectCommand));
+    vkCmdDrawIndexedIndirect(cmd, m_indirectBuffers[frameIndex].buffer, indOff, count, sizeof(VkDrawIndexedIndirectCommand));
 }
 
 void RanchWorld::shutdown(VulkanContext& vk) {
     VmaAllocator alloc = vk.allocator();
     destroyGpuBuffer(alloc, m_materialsBuffer);
     destroyGpuBuffer(alloc, m_instancesBuffer);
-    destroyGpuBuffer(alloc, m_indirectBuffer);
+    for (auto& buf : m_indirectBuffers) {
+        destroyGpuBuffer(alloc, buf);
+    }
     destroyGpuBuffer(alloc, m_megaIndexBuffer);
     destroyGpuBuffer(alloc, m_megaVertexBuffer);
+    m_allIndirectCmds.clear();
+    m_worldSpheres.clear();
     m_drawCount = 0;
 }
 

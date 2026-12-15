@@ -21,22 +21,25 @@ float PSMain(FSIn input) : SV_Target0 {
     float dC = gDepth.SampleLevel(gLinearClamp, input.uv, 0.0f).r;
     if (dC >= 0.9998f) return 1.0f;
 
-    float  zC  = linearizeDepth(dC);
-    float2 tx  = gPc.p0.xy;
-    float  sum = 0.0f;
-    float  wSum = 0.0f;
+    float  zC     = linearizeDepth(dC);
+    float2 tx     = gPc.p0.xy;
+    float  depthK = 3.5f / max(zC * 0.15f, 0.25f);
+    float  sum    = 0.0f;
+    float  wSum   = 0.0f;
 
-    // 5x5 depth-aware cross-bilateral filter eliminates IGN grain while preserving crisp edges
+    // Fast 3x3 depth-aware cross-bilateral filter (precomputed spatial weights, rational depth falloff, zero exp()!)
+    static const float kSpatial[3] = {1.0f, 0.72f, 0.52f};
     [unroll]
-    for (int y = -2; y <= 2; ++y) {
+    for (int y = -1; y <= 1; ++y) {
         [unroll]
-        for (int x = -2; x <= 2; ++x) {
+        for (int x = -1; x <= 1; ++x) {
             float2 suv = input.uv + float2(float(x), float(y)) * tx;
             float  ao  = gAoRaw.SampleLevel(gLinearClamp, suv, 0.0f).r;
             float  zS  = linearizeDepth(gDepth.SampleLevel(gLinearClamp, suv, 0.0f).r);
 
-            float spatialW = exp(-float(x * x + y * y) * 0.22f);
-            float depthW   = exp(-abs(zS - zC) * (3.5f / max(zC * 0.15f, 0.25f)));
+            float spatialW = kSpatial[abs(x) + abs(y)];
+            float dz       = abs(zS - zC) * depthK;
+            float depthW   = rcp(1.0f + dz * dz);
             float w        = spatialW * depthW;
             sum  += ao * w;
             wSum += w;

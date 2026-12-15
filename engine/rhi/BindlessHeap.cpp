@@ -2,6 +2,7 @@
 #include "rhi/VulkanContext.hpp"
 #include "core/Log.hpp"
 
+#include <algorithm>
 #include <array>
 
 namespace slime {
@@ -20,6 +21,10 @@ bool BindlessHeap::init(VulkanContext& vk) {
     sampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sampInfo.minLod       = 0.0f;
     sampInfo.maxLod       = VK_LOD_CLAMP_NONE;
+    if (vk.samplerAnisotropyEnabled()) {
+        sampInfo.anisotropyEnable = VK_TRUE;
+        sampInfo.maxAnisotropy    = std::min(16.0f, vk.maxSamplerAnisotropy());
+    }
 
     if (vkCreateSampler(device, &sampInfo, nullptr, &m_samplerRepeat) != VK_SUCCESS) {
         log::error("Failed to create repeat sampler");
@@ -148,8 +153,14 @@ u32 BindlessHeap::registerTexture(VkDevice device, GpuTexture&& tex) {
     return index;
 }
 
-u32 BindlessHeap::loadTexture(VulkanContext& vk, const std::filesystem::path& path, bool generateMipmaps) {
-    const std::string key = path.lexically_normal().string() + (generateMipmaps ? "|mip" : "|nomip");
+u32 BindlessHeap::loadTexture(
+    VulkanContext&               vk,
+    const std::filesystem::path& path,
+    bool                         generateMipmaps,
+    f32                          alphaCoverageCutoff
+) {
+    const std::string key = path.lexically_normal().string() + (generateMipmaps ? "|mip" : "|nomip")
+                            + (alphaCoverageCutoff > 0.0f ? "|acov" : "");
     if (auto it = m_pathCache.find(key); it != m_pathCache.end()) {
         return it->second;
     }
@@ -159,7 +170,7 @@ u32 BindlessHeap::loadTexture(VulkanContext& vk, const std::filesystem::path& pa
     }
 
     GpuTexture tex{};
-    if (!loadTextureFromFile(vk, path, generateMipmaps, tex)) {
+    if (!loadTextureFromFile(vk, path, generateMipmaps, tex, alphaCoverageCutoff)) {
         log::warn("Falling back to white texture for '{}'", path.string());
         return m_whiteTexIndex;
     }

@@ -17,9 +17,11 @@ enum class BlendMode {
 enum class VertexInputKind {
     None,
     PositionOnly, // pos(0) — depth-only shadow passes
+    SlimeShadow,  // pos(0), color(5) — skinned slime depth-only shadow pass
     RanchEnv,     // pos(0), normal(1), uv0(3), color(5)
     RanchWorld,   // pos(0), normal(1), uv0(3), uv1(4), color(5)
-    SlimeBody,    // pos(0), normal(1), uv0(3), uv1(4)
+    SlimeBody,     // pos(0), normal(1), uv0(3), uv1(4)
+    SlimeBodyInst, // pos(0), normal(1), uv0(3), uv1(4), color(5) — 1:1 skinned instanced slimes
     SlimeFace,    // pos(0), normal(1), tangent(2), uv0(3), color(5)
 };
 
@@ -36,6 +38,7 @@ struct GraphicsPipelineDesc {
     VkCompareOp           depthCompare      = VK_COMPARE_OP_LESS_OR_EQUAL;
     VkCullModeFlags       cullMode          = VK_CULL_MODE_BACK_BIT;
     VkSampleCountFlagBits samples           = VK_SAMPLE_COUNT_1_BIT;
+    bool                  alphaToCoverage   = false;
     bool                  depthBiasEnable   = false;
     f32                   depthBiasConstant = 0.0f;
     f32                   depthBiasSlope    = 0.0f;

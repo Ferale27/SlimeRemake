@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
                 shotPtr,
                 [&](VkCommandBuffer cmd, slime::u32 frameIdx, VkExtent2D extent) {
                     if (!phase2Viewer) {
-                        ranchScene.renderShadowPass(cmd, frameIdx, extent);
+                        ranchScene.renderShadowPass(vk, cmd, frameIdx, extent);
                     }
                 })) {
             renderOk = false;
@@ -193,6 +193,14 @@ int main(int argc, char** argv) {
     if (!phase2Viewer) {
         slime::log::info("Phase 3 Stats: Slimes={}, AvgFPS={:.1f}, AvgAVX2SolverMs={:.3f} ms, PeakAVX2SolverMs={:.3f} ms",
                          ranchScene.slimeCount(), avgFps, avgSolverMs, maxSolverMs);
+        const auto& gt = vk.gpuTimingStats();
+        if (gt.sampleCount > 0) {
+            const double inv = 1.0 / static_cast<double>(gt.sampleCount);
+            slime::log::info("GPU Timings ({} samples): Total={:.3f} ms | CSM={:.3f} ms | MainHDR={:.3f} ms | GTAO={:.3f} ms | Bloom={:.3f} ms | Composite={:.3f} ms",
+                             gt.sampleCount,
+                             gt.totalMs * inv, gt.csmMs * inv, gt.mainHdrMs * inv,
+                             gt.gtaoMs * inv, gt.bloomMs * inv, gt.compositeMs * inv);
+        }
         ranchScene.shutdown(vk);
     } else {
         phase2Scene.shutdown(vk);

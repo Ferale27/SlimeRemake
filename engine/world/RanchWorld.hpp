@@ -3,6 +3,7 @@
 #include "core/Types.hpp"
 #include "rhi/Buffer.hpp"
 
+#include <array>
 #include <filesystem>
 #include <vector>
 
@@ -62,9 +63,19 @@ public:
     );
     void shutdown(VulkanContext& vk);
 
-    void drawIndirect(VkCommandBuffer cmd) const;
+    static constexpr u32 PASS_MAIN = 0;
+    static constexpr u32 PASS_CSM0 = 1;
+    static constexpr u32 PASS_CSM1 = 2;
+    static constexpr u32 PASS_CSM2 = 3;
+    static constexpr u32 PASS_COUNT = 4;
+
+    void cullAndUpload(u32 frameIndex, u32 passSlot, const std::array<glm::vec4, 6>& planes) noexcept;
+    void drawIndirect(VkCommandBuffer cmd, u32 frameIndex, u32 passSlot) const;
 
     [[nodiscard]] u32 drawCount() const noexcept { return m_drawCount; }
+    [[nodiscard]] u32 visibleCount(u32 frameIndex, u32 passSlot) const noexcept {
+        return m_visibleCounts[frameIndex][passSlot];
+    }
     [[nodiscard]] const glm::vec3& spawnPoint() const noexcept { return m_spawnPoint; }
     [[nodiscard]] const glm::vec3& boundsMin() const noexcept { return m_boundsMin; }
     [[nodiscard]] const glm::vec3& boundsMax() const noexcept { return m_boundsMax; }
@@ -77,9 +88,16 @@ public:
 private:
     GpuBuffer m_megaVertexBuffer;
     GpuBuffer m_megaIndexBuffer;
-    GpuBuffer m_indirectBuffer;
     GpuBuffer m_instancesBuffer;
     GpuBuffer m_materialsBuffer;
+
+    // Per-frame host-visible indirect buffers (4 pass slots: Main + 3 CSM cascades)
+    static constexpr u32 MAX_FRAMES = 2;
+    std::array<GpuBuffer, MAX_FRAMES>                   m_indirectBuffers{};
+    std::array<std::array<u32, PASS_COUNT>, MAX_FRAMES> m_visibleCounts{};
+
+    std::vector<VkDrawIndexedIndirectCommand> m_allIndirectCmds;
+    std::vector<glm::vec4>                    m_worldSpheres; // xyz = world center, w = radius
 
     u32       m_drawCount  = 0;
     glm::vec3 m_spawnPoint{0.0f, 1.15f, 0.0f};

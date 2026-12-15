@@ -46,7 +46,7 @@ public:
 
     void update(Window& window, const FrameInput& input, f32 dt);
     [[nodiscard]] bool ensurePostSize(VulkanContext& vk, VkExtent2D extent);
-    void renderShadowPass(VkCommandBuffer cmd, u32 frameIndex, VkExtent2D extent);
+    void renderShadowPass(const VulkanContext& vk, VkCommandBuffer cmd, u32 frameIndex, VkExtent2D extent);
     void render(VkCommandBuffer cmd, u32 frameIndex, VkExtent2D extent);
 
     [[nodiscard]] u32 slimeCount() const noexcept { return m_slimes.count; }
@@ -55,8 +55,9 @@ public:
     [[nodiscard]] f32 lastSolverMs() const noexcept { return m_lastSolverMs; }
 
 private:
-    static constexpr u32 SHADOW_CASCADES = 3;
-    static constexpr u32 SHADOW_MAP_SIZE = 2048;
+    static constexpr u32      SHADOW_CASCADES = 3;
+    static constexpr u32      SHADOW_MAP_SIZE = 2048;
+    static constexpr VkFormat SHADOW_FORMAT   = VK_FORMAT_D16_UNORM;
 
     struct alignas(16) ShadowUniformsGpu {
         glm::mat4 lightViewProj[SHADOW_CASCADES]{glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f)};
@@ -72,6 +73,11 @@ private:
         glm::vec4 sunDirIntensity{0.42f, 0.78f, -0.46f, 1.05f};
         glm::vec4 sunColor{1.0f, 0.96f, 0.88f, 1.0f};
         glm::vec4 fogColor{0.4314f, 0.8784f, 0.6902f, 0.0f};
+        glm::vec4 skyZenith{0.059f, 0.514f, 0.651f, 11.5f};
+        glm::vec4 skyHorizon{0.431f, 0.882f, 0.694f, 0.0f};
+        glm::vec4 fogParams{0.0042f, 38.0f, -2.0f, 0.045f};
+        glm::vec4 pointLightPosRadius[4]{};
+        glm::vec4 pointLightColor[4]{};
     };
 
     struct DrawPushConstants {
@@ -120,11 +126,12 @@ private:
     std::vector<SlimeFaceMaterialGpu> m_slimeFaceMats; // 0 = PinkEyes, 1 = PinkMouth, 2 = TabbyEyes, 3 = TabbyMouth
     RanchLightingData                 m_lighting;
 
-    // CPU staging for frustum-culled Pink(Near|Far)-then-Tabby(Near|Far) instance upload
-    std::vector<SlimeInstanceGpu> m_packedInstances;
+    // Frustum-culled Pink(C0|Near|Far)-then-Tabby(C0|Near|Far) counts (direct SSBO write, zero staging copy!)
     u32                           m_pinkCount      = 0;
+    u32                           m_pinkC0Count    = 0;
     u32                           m_pinkNearCount  = 0;
     u32                           m_tabbyCount     = 0;
+    u32                           m_tabbyC0Count   = 0;
     u32                           m_tabbyNearCount = 0;
 
     // Cascaded Shadow Map resources (3 x 2048x2048 D32_SFLOAT)
@@ -133,6 +140,8 @@ private:
     VkImageView                          m_shadowArrayView = VK_NULL_HANDLE;
     std::array<VkImageView, SHADOW_CASCADES> m_shadowLayerViews{};
     VkSampler                            m_shadowSampler   = VK_NULL_HANDLE;
+    glm::mat4                            m_cachedCsm2VP{1.0f};
+    u32                                  m_csmFrameCounter = 0;
 
     VkDescriptorSetLayout                                        m_sceneSetLayout = VK_NULL_HANDLE;
     VkDescriptorPool                                             m_scenePool      = VK_NULL_HANDLE;
@@ -146,8 +155,10 @@ private:
     VkPipeline m_slimeBodyInstPipeline  = VK_NULL_HANDLE;
     VkPipeline m_slimeMouthInstPipeline = VK_NULL_HANDLE;
     VkPipeline m_slimeEyesInstPipeline  = VK_NULL_HANDLE;
+    VkPipeline m_ambientParticlesPipe   = VK_NULL_HANDLE;
 
     f32  m_time            = 0.0f;
+    f32  m_timeOfDayHours  = 11.5f; // Starts at iconic level3 midday (11:30), advances at 1 game hour / 60s
     f32  m_lastSolverMs    = 0.0f;
     f32  m_titleAccumSec   = 0.0f;
     u32  m_fpsFrames       = 0;

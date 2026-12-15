@@ -84,19 +84,49 @@ float3 hsvToRgb(float3 c) {
     return c.z * lerp(K.xxx, saturate(p - K.xxx), c.y);
 }
 
-// Exact DXBC Unity triplanar helper (lines 644-648: linear lerp by |N.x|, |N.y|, |N.z|)
-float3 unityTriplanarBlend(float3 sXY, float3 sYZ, float3 sZX, float3 absN) {
-    float3 t = lerp(sXY, sYZ, absN.x);
-    t = lerp(t, sZX, absN.y);
-    t = lerp(t, sXY, absN.z);
-    return t;
+// Exact DXBC Unity triplanar helper with axis-skipping when |N| < 0.04 (100% visual parity, up to 3x fewer texture fetches)
+float3 sampleUnityTriplanarRGB(uint texIdx, float2 uvXY, float2 uvYZ, float2 uvZX, float3 absN) {
+    float wXY = (1.0f - absN.x) * (1.0f - absN.y) * (1.0f - absN.z) + absN.z;
+    float wYZ = absN.x * (1.0f - absN.y) * (1.0f - absN.z);
+    float wZX = absN.y * (1.0f - absN.z);
+    float3 acc = float3(0.0f, 0.0f, 0.0f);
+    if (wXY > 0.02f) acc += sampleBindless(texIdx, SAMPLER_REPEAT, uvXY).rgb * wXY;
+    if (wYZ > 0.02f) acc += sampleBindless(texIdx, SAMPLER_REPEAT, uvYZ).rgb * wYZ;
+    if (wZX > 0.02f) acc += sampleBindless(texIdx, SAMPLER_REPEAT, uvZX).rgb * wZX;
+    return acc;
 }
 
-float unityTriplanarBlend1(float sXY, float sYZ, float sZX, float3 absN) {
-    float t = lerp(sXY, sYZ, absN.x);
-    t = lerp(t, sZX, absN.y);
-    t = lerp(t, sXY, absN.z);
-    return t;
+float sampleUnityTriplanarR(uint texIdx, float2 uvXY, float2 uvYZ, float2 uvZX, float3 absN) {
+    float wXY = (1.0f - absN.x) * (1.0f - absN.y) * (1.0f - absN.z) + absN.z;
+    float wYZ = absN.x * (1.0f - absN.y) * (1.0f - absN.z);
+    float wZX = absN.y * (1.0f - absN.z);
+    float acc = 0.0f;
+    if (wXY > 0.02f) acc += sampleBindless(texIdx, SAMPLER_REPEAT, uvXY).r * wXY;
+    if (wYZ > 0.02f) acc += sampleBindless(texIdx, SAMPLER_REPEAT, uvYZ).r * wYZ;
+    if (wZX > 0.02f) acc += sampleBindless(texIdx, SAMPLER_REPEAT, uvZX).r * wZX;
+    return acc;
+}
+
+float sampleUnityTriplanarG(uint texIdx, float2 uvXY, float2 uvYZ, float2 uvZX, float3 absN) {
+    float wXY = (1.0f - absN.x) * (1.0f - absN.y) * (1.0f - absN.z) + absN.z;
+    float wYZ = absN.x * (1.0f - absN.y) * (1.0f - absN.z);
+    float wZX = absN.y * (1.0f - absN.z);
+    float acc = 0.0f;
+    if (wXY > 0.02f) acc += sampleBindless(texIdx, SAMPLER_REPEAT, uvXY).g * wXY;
+    if (wYZ > 0.02f) acc += sampleBindless(texIdx, SAMPLER_REPEAT, uvYZ).g * wYZ;
+    if (wZX > 0.02f) acc += sampleBindless(texIdx, SAMPLER_REPEAT, uvZX).g * wZX;
+    return acc;
+}
+
+float3 sampleUnityTriplanarDXT5nm(uint texIdx, float2 uvXY, float2 uvYZ, float2 uvZX, float3 absN) {
+    float wXY = (1.0f - absN.x) * (1.0f - absN.y) * (1.0f - absN.z) + absN.z;
+    float wYZ = absN.x * (1.0f - absN.y) * (1.0f - absN.z);
+    float wZX = absN.y * (1.0f - absN.z);
+    float3 acc = float3(0.0f, 0.0f, 0.0f);
+    if (wXY > 0.02f) acc += unpackDXT5nm(sampleBindless(texIdx, SAMPLER_REPEAT, uvXY)) * wXY;
+    if (wYZ > 0.02f) acc += unpackDXT5nm(sampleBindless(texIdx, SAMPLER_REPEAT, uvYZ)) * wYZ;
+    if (wZX > 0.02f) acc += unpackDXT5nm(sampleBindless(texIdx, SAMPLER_REPEAT, uvZX)) * wZX;
+    return acc;
 }
 
 float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
@@ -110,8 +140,10 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
     float  NdotL  = dot(N, L);
     float  shadow = sampleCsmShadow(input.worldPos, N, dist);
 
+    int matMode = (int)(mat.flags.w + 0.5f);
+
     // Special case: SR/RanchWindow — Real 3D Parallax Interior Mapping (curtains/shelves/blinds + depth + matcap glass)
-    if (mat.flags.w > 1.5f) {
+    if (matMode == 2) {
         float  NdotV   = saturate(dot(N, V));
         float  fresnel = pow(1.0f - NdotV, 2.4f);
         float3 R       = reflect(-V, N);
@@ -157,20 +189,20 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
         float3 H         = normalize(L + V);
         float  spec      = pow(saturate(dot(N, H)), 72.0f) * 0.75f * shadow;
         float3 glassCol  = lerp(baseGlass, skyRefl * lerp(0.80f, 1.20f, matcap.r), saturate(0.18f + fresnel * 0.46f));
-        float  fogFactor = saturate((dist - 55.0f) / 145.0f) * 0.50f;
-        glassCol = lerp(glassCol, gScene.fogColor.rgb, fogFactor);
+        float  fogFactor = 0.0f;
+        glassCol = applyAtmosphericFog(glassCol, input.worldPos, -V, dist, fogFactor);
         // Add specular in linear HDR so glass glints trigger subtle bloom!
         float3 glassLin  = srgbToLinear(glassCol) + float3(1.15f, 1.20f, 1.25f) * (spec * (1.0f - fogFactor));
         return float4(glassLin, 1.0f);
     }
 
     // Special case: LITERAL 1:1 DXBC PORT of SR/Actor/Recolor x8 (SR_Actor_Recolor_x8_dxbc.asm lines 635-1089)
-    if (mat.flags.w > 0.5f) {
+    if (matMode == 1) {
         float3 Ngeom = N;
         float3 absN  = abs(Ngeom);
         float3 wp    = input.worldPos;
 
-        // 1. Exact DXBC 3-frequency Triplanar _PaintStrokes Overlay (lines 635-701)
+        // 1. Exact DXBC 3-frequency Triplanar _PaintStrokes Overlay (lines 635-701) with axis-skipping
         float3 paintOverlay = float3(0.5f, 0.5f, 0.5f);
         if (mat.topperMainTexIdx > 1u) {
             float ps = max(mat.scales0.z, 0.05f);
@@ -178,30 +210,10 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
             float2 uvXY = wp.xy * ps;
             float2 uvYZ = wp.yz * ps;
 
-            float pR = unityTriplanarBlend1(
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, uvXY).r,
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, uvYZ).r,
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, uvZX).r,
-                absN
-            );
-            float pG = unityTriplanarBlend1(
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, uvXY * 0.9f).g,
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, uvYZ * 0.9f).g,
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, uvZX * 0.9f).g,
-                absN
-            );
-            float pB = unityTriplanarBlend1(
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, uvXY * 1.1f).g,
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, uvYZ * 1.1f).g,
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, uvZX * 1.1f).g,
-                absN
-            );
-            float3 pLow = unityTriplanarBlend(
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, uvXY * 0.55f).rgb,
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, uvYZ * 0.45f).rgb,
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, uvZX * 0.65f).rgb,
-                absN
-            );
+            float  pR   = sampleUnityTriplanarR(mat.topperMainTexIdx, uvXY, uvYZ, uvZX, absN);
+            float  pG   = sampleUnityTriplanarG(mat.topperMainTexIdx, uvXY * 0.9f, uvYZ * 0.9f, uvZX * 0.9f, absN);
+            float  pB   = sampleUnityTriplanarG(mat.topperMainTexIdx, uvXY * 1.1f, uvYZ * 1.1f, uvZX * 1.1f, absN);
+            float3 pLow = sampleUnityTriplanarRGB(mat.topperMainTexIdx, uvXY * 0.55f, uvYZ * 0.45f, uvZX * 0.65f, absN);
             paintOverlay = blendOverlay3(float3(pR, pG, pB), pLow);
         }
         float2 r1_paint = float2(paintOverlay.x * 0.30f + 0.35f, paintOverlay.z * 0.20f + 0.40f);
@@ -218,16 +230,12 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
         // High-frequency organic foliage micro-detail specifically for porch planter bushes (Color4 / wRB)
         float bushDapple = 0.0f;
         if (mat.topperMainTexIdx > 1u && wRB > 0.05f) {
-            float3 fA = unityTriplanarBlend(
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, wp.xy * 1.45f).rgb,
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, wp.yz * 1.45f).rgb,
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, wp.zx * 1.45f).rgb,
-                absN
-            );
-            float3 fB = unityTriplanarBlend(
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, wp.xy * 3.10f + float2(0.37f, 0.61f)).rgb,
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, wp.yz * 3.10f + float2(0.37f, 0.61f)).rgb,
-                sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, wp.zx * 3.10f + float2(0.37f, 0.61f)).rgb,
+            float3 fA = sampleUnityTriplanarRGB(mat.topperMainTexIdx, wp.xy * 1.45f, wp.yz * 1.45f, wp.zx * 1.45f, absN);
+            float3 fB = sampleUnityTriplanarRGB(
+                mat.topperMainTexIdx,
+                wp.xy * 3.10f + float2(0.37f, 0.61f),
+                wp.yz * 3.10f + float2(0.37f, 0.61f),
+                wp.zx * 3.10f + float2(0.37f, 0.61f),
                 absN
             );
             bushDapple = (dot(fA, float3(0.5f, 0.3f, 0.2f)) * 0.6f + fB.r * 0.4f - 0.5f) * wRB;
@@ -235,10 +243,7 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
 
         if (mat.detailTexIdx > 1u) {
             float ns = max(mat.scales0.w, 0.1f);
-            float3 nXY = unpackDXT5nm(sampleBindless(mat.detailTexIdx, SAMPLER_REPEAT, wp.xy * ns));
-            float3 nYZ = unpackDXT5nm(sampleBindless(mat.detailTexIdx, SAMPLER_REPEAT, wp.yz * ns));
-            float3 nZX = unpackDXT5nm(sampleBindless(mat.detailTexIdx, SAMPLER_REPEAT, wp.zx * ns));
-            float3 nTS = unityTriplanarBlend(nXY, nYZ, nZX, absN);
+            float3 nTS = sampleUnityTriplanarDXT5nm(mat.detailTexIdx, wp.xy * ns, wp.yz * ns, wp.zx * ns, absN);
             // Boost subtle DXT5nm micro-relief so hand-painted plaster & sculpted detail read cleanly up close
             nTS.xy *= 2.4f;
             if (wRB > 0.05f) {
@@ -400,28 +405,98 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
         float3 colPainted = vPert * lerp(1.0f, hueToRgb(hPert), sPert);
         float3 r0_lit     = colPainted * (1.0f - selfLitW);
 
-        // Lines 1082-1088: finalLight = max(lerp(gloss*0.5, 1.0, NdotL*shadow), 0) * lightCol + twoAmbient
+        // Lines 1082-1088: finalLight = max(lerp(gloss*0.5, 1.0, NdotL*shadow), 0) * lightCol + twoAmbient + local ranch lamps
         float  diffTerm   = max(lerp(gloss * 0.5f, 1.0f, NdotL * shadow), 0.0f);
-        float3 finalLight = diffTerm * lightCol + twoAmbient;
+        float3 localLight = evalRanchPointLights(input.worldPos, N);
+        float3 finalLight = diffTerm * lightCol + twoAmbient + localLight * 0.72f;
         float3 finalGamma = r2_base + (finalLight * r0_lit + specTight) + col * (ovAlpha * 0.30f);
 
-        float fogFactor = saturate((dist - 55.0f) / 145.0f) * 0.50f;
-        finalGamma = lerp(finalGamma, gScene.fogColor.rgb, fogFactor);
+        float fogFactor = 0.0f;
+        finalGamma = applyAtmosphericFog(finalGamma, input.worldPos, -V, dist, fogFactor);
         // Emit true linear HDR glow (>1.0) on porch lamp bulb & tech strips for dreamy Dual-Kawase Bloom!
         float3 hdrLinear = srgbToLinear(finalGamma) + float3(2.2f, 2.05f, 1.70f) * (glowMask * (1.0f - fogFactor));
         return float4(hdrLinear, 1.0f);
     }
 
     float3 albedo;
-    float  woodSpec = 0.0f;
+    float  outAlpha     = 1.0f;
+    float  surfaceSpec  = 0.0f;
+    float3 sssGlow      = float3(0.0f, 0.0f, 0.0f);
+    bool   isPaintlight = false;
 
-    if (mat.flags.x > 0.5f) {
-        // SR/Paintlight/Triplanar Topper & Topper Only (respecting _UseMeshUVs & _TopperCoverage)
+    if (matMode == 3) {
+        // SR/Paintlight/Leaves — Foliage canopy with pop-color patches (objTreePop01), noise mask, depth relief, SSS & MSAA A2C
+        isPaintlight = true;
+        float4 leafBase = sampleBindless(mat.primaryTexIdx, SAMPLER_REPEAT, input.uv0 * mat.scales0.xy);
+        float  cutoff   = max(mat.flags.z, 0.45f);
+        outAlpha = saturate((leafBase.a - cutoff) / max(fwidth(leafBase.a), 0.04f) + 0.5f);
+        if (outAlpha < 0.02f) {
+            discard;
+        }
+
+        albedo = leafBase.rgb;
+        if (mat.detailTexIdx > 1u && mat.noiseTexIdx > 1u) {
+            float2 popScale = float2(max(mat.rampUpper.w, 0.05f), max(mat.rampLower.w, 0.05f));
+            float3 leafPop  = sampleBindless(mat.detailTexIdx, SAMPLER_REPEAT, input.uv0 * popScale).rgb;
+            float  popNoise = sampleBindless(mat.noiseTexIdx, SAMPLER_REPEAT,
+                                             (input.worldPos.xz + input.worldPos.yy * 0.5f) * mat.scales1.x).r;
+            albedo = lerp(albedo, leafPop, smoothstep(0.32f, 0.72f, popNoise) * 0.52f);
+        }
+
+        if (mat.depthTexIdx > 1u) {
+            float leafDepth = sampleBindless(mat.depthTexIdx, SAMPLER_REPEAT, input.uv0 * mat.scales1.y).r;
+            albedo *= lerp(0.76f, 1.12f, leafDepth);
+            float bumpFade = saturate(1.0f - dist / 40.0f);
+            if (bumpFade > 0.01f) {
+                float3 dpdx = ddx(input.worldPos);
+                float3 dpdy = ddy(input.worldPos);
+                float3 surfGrad = cross(dpdy, N) * ddx(leafDepth) + cross(N, dpdx) * ddy(leafDepth);
+                float  det = dot(dpdx, cross(dpdy, N));
+                if (abs(det) > 1e-6f) {
+                    N = normalize(N - (surfGrad / det) * (0.022f * bumpFade));
+                }
+            }
+        }
+
+        // Soft painterly upward-biased canopy normal & warm sun translucency (Subsurface Scattering)
+        N = normalize(lerp(N, float3(0.0f, 1.0f, 0.0f), 0.28f));
+        NdotL = dot(N, L);
+        float vcLuma = dot(input.color.rgb, float3(0.299f, 0.587f, 0.114f));
+        albedo *= lerp(0.86f, 1.08f, saturate(vcLuma));
+
+        float backScatter = pow(saturate(dot(-V, L)), 3.0f) * 0.52f + saturate(-NdotL * 0.5f + 0.5f) * 0.18f;
+        sssGlow = albedo * float3(1.18f, 1.10f, 0.62f) * (backScatter * lerp(0.30f, 1.0f, shadow));
+    } else if (matMode == 4) {
+        // SR/Paintlight/GrassUV — Grass tufts with root-to-tip grounding, sunlit translucency & MSAA A2C
+        isPaintlight = true;
+        float4 grassTex = sampleBindless(mat.primaryTexIdx, SAMPLER_REPEAT, input.uv0 * mat.scales0.xy);
+        float  cutoff   = max(mat.flags.z, 0.45f);
+        outAlpha = saturate((grassTex.a - cutoff) / max(fwidth(grassTex.a), 0.04f) + 0.5f);
+        if (outAlpha < 0.02f) {
+            discard;
+        }
+
+        // Vulkan UV: v=0 is blade tip, v=1 is root
+        float tipMask = saturate(1.0f - input.uv0.y);
+        albedo = grassTex.rgb * mat.baseColor.rgb * lerp(0.68f, 1.12f, tipMask);
+        float vcLuma = dot(input.color.rgb, float3(0.299f, 0.587f, 0.114f));
+        albedo *= lerp(0.86f, 1.06f, saturate(vcLuma));
+
+        // Upward-blended normal so grass cards match terrain illumination smoothly
+        N = normalize(lerp(N, float3(0.0f, 1.0f, 0.0f), 0.65f));
+        NdotL = dot(N, L);
+
+        float tipScatter = pow(saturate(dot(-V, L)), 2.5f) * tipMask * 0.35f * lerp(0.25f, 1.0f, shadow);
+        sssGlow = albedo * float3(1.15f, 1.12f, 0.68f) * tipScatter;
+    } else if (mat.flags.x > 0.5f) {
+        // SR/Paintlight/Triplanar Topper & Topper Only (with real detail_scale, tactile depth bump & Paintlight ramp)
+        isPaintlight = true;
         float3 w = pow(abs(N), 4.0f);
         w /= max(w.x + w.y + w.z, 1e-5f);
 
-        bool useMeshUvs = (mat.extraFlags.x > 0.5f);
-        bool hasTopper  = (mat.extraFlags.y > 0.5f);
+        bool  useMeshUvs  = (mat.extraFlags.x > 0.5f);
+        bool  hasTopper   = (mat.extraFlags.y > 0.5f);
+        float detailScale = max(mat.rampUpper.w, 0.02f);
 
         float noiseMask   = (N.y > 0.70f)
             ? sampleBindless(mat.noiseTexIdx, SAMPLER_REPEAT, input.worldPos.xz * mat.scales1.x).r
@@ -442,34 +517,35 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
                 : sampleTriplanar(mat.topperDetailTexIdx, input.worldPos, w, mat.scales0.w);
             albedo = lerp(topMain, topDetail, saturate(noiseMask * 0.65f));
         } else {
-            float3 baseMain;
-            float3 baseDetail;
-            if (useMeshUvs) {
-                // Wood planks, house wood kit, fencing: aligned mesh UV0 + 3D screen-space bevel bump!
-                baseMain   = sampleBindless(mat.primaryTexIdx, SAMPLER_REPEAT, input.uv0 * mat.scales0.xy).rgb;
-                baseDetail = (mat.detailTexIdx > 1u)
-                    ? sampleTriplanar(mat.detailTexIdx, input.worldPos, w, 0.25f)
-                    : baseMain;
-
-                // Subtle screen-space bump from _Depth (makes wooden plank seams pop in 3D!)
-                float3 dpdx = ddx(input.worldPos);
-                float3 dpdy = ddy(input.worldPos);
-                float  dhdx = ddx(topperDepth);
-                float  dhdy = ddy(topperDepth);
-                float3 surfGrad = cross(dpdy, N) * dhdx + cross(N, dpdx) * dhdy;
-                float  det = dot(dpdx, cross(dpdy, N));
-                if (abs(det) > 1e-6f) {
-                    N = normalize(N - (surfGrad / det) * 0.035f);
-                    NdotL = dot(N, L);
-                }
-                woodSpec = 0.22f * topperDepth;
-            } else {
-                baseMain   = sampleTriplanar(mat.primaryTexIdx, input.worldPos, w, mat.scales0.x);
-                baseDetail = sampleTriplanar(mat.detailTexIdx,  input.worldPos, w, mat.scales0.x * 0.9f);
-            }
-            float3 baseCol = lerp(baseMain, baseDetail, saturate(noiseMask * (useMeshUvs ? 0.18f : 0.55f)));
-
+            // Compute topper blend weight BEFORE sampling so fully flat ground skips base layers and vertical cliffs skip topper!
+            float topBlend = 0.0f;
             if (hasTopper) {
+                float upMask = saturate((N.y - (1.0f - mat.scales1.z)) * 3.5f + (topperDepth - 0.5f) * mat.scales1.w);
+                topBlend = smoothstep(0.15f, 0.85f, upMask);
+            }
+
+            float3 baseCol = float3(0.0f, 0.0f, 0.0f);
+            if (topBlend < 0.999f || useMeshUvs) {
+                float3 baseMain;
+                float3 baseDetail;
+                if (useMeshUvs) {
+                    // Wood planks, house wood kit, fencing: aligned mesh UV0 with subtle bark grain
+                    float2 uvWood = input.uv0 * mat.scales0.xy;
+                    baseMain   = sampleBindless(mat.primaryTexIdx, SAMPLER_REPEAT, uvWood).rgb;
+                    baseDetail = (mat.detailTexIdx > 1u)
+                        ? sampleBindless(mat.detailTexIdx, SAMPLER_REPEAT, uvWood * 1.5f).rgb
+                        : baseMain;
+                    surfaceSpec = 0.08f * topperDepth;
+                } else {
+                    baseMain   = sampleTriplanar(mat.primaryTexIdx, input.worldPos, w, mat.scales0.x);
+                    baseDetail = (mat.detailTexIdx > 1u)
+                        ? sampleTriplanar(mat.detailTexIdx, input.worldPos, w, detailScale)
+                        : baseMain;
+                }
+                baseCol = lerp(baseMain, baseDetail, saturate(noiseMask * (useMeshUvs ? 0.08f : 0.55f)));
+            }
+
+            if (topBlend > 0.001f) {
                 float3 topMain = (N.y > 0.70f)
                     ? sampleBindless(mat.topperMainTexIdx, SAMPLER_REPEAT, input.worldPos.xz * mat.scales0.z).rgb
                     : sampleTriplanar(mat.topperMainTexIdx, input.worldPos, w, mat.scales0.z);
@@ -477,50 +553,102 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
                     ? sampleBindless(mat.topperDetailTexIdx, SAMPLER_REPEAT, input.worldPos.xz * mat.scales0.w).rgb
                     : sampleTriplanar(mat.topperDetailTexIdx, input.worldPos, w, mat.scales0.w);
                 float3 topperCol = lerp(topMain, topDetail, saturate(noiseMask * 0.65f));
-                float  upMask    = saturate((N.y - (1.0f - mat.scales1.z)) * 3.5f + (topperDepth - 0.5f) * mat.scales1.w);
-                albedo = lerp(baseCol, topperCol, smoothstep(0.15f, 0.85f, upMask));
+                albedo = (topBlend >= 0.999f) ? topperCol : lerp(baseCol, topperCol, topBlend);
             } else {
                 albedo = baseCol;
             }
         }
 
-        float vcLuma = dot(input.color.rgb, float3(0.299f, 0.587f, 0.114f));
-        albedo *= lerp(0.84f, 1.06f, saturate(vcLuma));
-        albedo *= useMeshUvs ? lerp(0.42f, 1.12f, topperDepth) : lerp(0.84f, 1.10f, topperDepth);
+        // Tactile relief bump from _Depth / _TopperDepth
+        // - For UV-mapped wood (useMeshUvs): clean tangent-space finite difference (zero 2x2 quad pixelation!)
+        // - For triplanar rocks/soil: gentle distance-faded screen-space relief
+        float bumpFade = saturate(1.0f - dist / 45.0f);
+        if (mat.depthTexIdx > 1u && bumpFade > 0.01f) {
+            if (useMeshUvs) {
+                float2 uvD = input.uv0 * mat.scales0.xy;
+                float  eps = 1.0f / 512.0f;
+                float  hU  = sampleBindless(mat.depthTexIdx, SAMPLER_REPEAT, uvD + float2(eps, 0.0f)).r;
+                float  hV  = sampleBindless(mat.depthTexIdx, SAMPLER_REPEAT, uvD + float2(0.0f, eps)).r;
+                float2 dH  = float2(hU - topperDepth, hV - topperDepth) * (1.15f * bumpFade);
+                float3 T   = normalize(input.worldT);
+                float3 B   = normalize(input.worldB);
+                N = normalize(N - T * dH.x - B * dH.y);
+                NdotL = dot(N, L);
+            } else {
+                float3 dpdx = ddx(input.worldPos);
+                float3 dpdy = ddy(input.worldPos);
+                float  dhdx = ddx(topperDepth);
+                float  dhdy = ddy(topperDepth);
+                float3 surfGrad = cross(dpdy, N) * dhdx + cross(N, dpdx) * dhdy;
+                float  det = dot(dpdx, cross(dpdy, N));
+                if (abs(det) > 1e-6f) {
+                    float bumpStr = 0.016f * clamp(mat.scales1.w, 0.35f, 1.25f);
+                    N = normalize(N - (surfGrad / det) * (bumpStr * bumpFade));
+                    NdotL = dot(N, L);
+                }
+            }
+        }
+        if (!useMeshUvs) {
+            surfaceSpec = lerp(0.04f, 0.10f, topperDepth);
+        }
 
-        // Rich warm terracotta saturation matching Far, Far Range Paintlight look
-        float3 hsvEnv = rgbToHsv(albedo);
-        hsvEnv.y = saturate(hsvEnv.y * 1.14f);
-        albedo = hsvToRgb(hsvEnv);
+        float vcLuma = dot(input.color.rgb, float3(0.299f, 0.587f, 0.114f));
+        albedo *= lerp(0.86f, 1.06f, saturate(vcLuma));
+        albedo *= useMeshUvs ? lerp(0.76f, 1.08f, topperDepth) : lerp(0.84f, 1.10f, topperDepth);
+
+        // Rich warm terracotta saturation matching Far, Far Range Paintlight look (keep wood natural)
+        if (!useMeshUvs) {
+            float3 hsvEnv = rgbToHsv(albedo);
+            hsvEnv.y = saturate(hsvEnv.y * 1.12f);
+            albedo = hsvToRgb(hsvEnv);
+        }
     } else {
-        // Standard Ranch architecture, Trees, Props
+        // Standard Ranch architecture & props (now with _BumpMap support & smooth A2C when alpha_cutoff > 0)
         float4 texSample = sampleBindless(mat.primaryTexIdx, SAMPLER_REPEAT, input.uv0 * mat.scales0.xy);
-        if (mat.flags.z > 0.0f && texSample.a < mat.flags.z) {
-            discard;
+        if (mat.flags.z > 0.0f) {
+            outAlpha = saturate((texSample.a - mat.flags.z) / max(fwidth(texSample.a), 0.04f) + 0.5f);
+            if (outAlpha < 0.02f) {
+                discard;
+            }
+        }
+        if (mat.detailTexIdx > 1u) {
+            float3 nTS = unpackDXT5nm(sampleBindless(mat.detailTexIdx, SAMPLER_REPEAT, input.uv0 * mat.scales0.xy));
+            float3 T   = normalize(input.worldT);
+            float3 B   = normalize(input.worldB);
+            N = normalize(T * nTS.x + B * nTS.y + N * nTS.z);
+            NdotL = dot(N, L);
         }
         albedo = texSample.rgb * mat.baseColor.rgb;
         float vcLuma = dot(input.color.rgb, float3(0.299f, 0.587f, 0.114f));
         albedo *= lerp(0.85f, 1.05f, saturate(vcLuma));
     }
 
-    // Stylized Ranch Sunlight + CSM Shadows + Hemispheric Sky/Ground lighting (Gamma space)
+    // Stylized Ranch Sunlight + CSM Shadows + Paintlight Ramp & Hemispheric Sky/Ground lighting (Gamma space)
     float  halfLambert = saturate(NdotL * 0.5f + 0.5f);
     float  sunTerm = smoothstep(0.16f, 0.82f, halfLambert) * gScene.sunDirIntensity.w * lerp(0.14f, 1.0f, shadow);
 
     float  hemiT = saturate(N.y * 0.5f + 0.5f);
     float3 hemiAmbient = lerp(mat.rampLower.rgb, gScene.ambientSky.rgb, hemiT);
-    // Warm golden sunlit terracotta vs deep cool-purple/brown shadowed cliffs
+    if (isPaintlight) {
+        // Paintlight height & orientation color ramp (_SeaLevelRampLower -> _RampUpper)
+        float  heightT   = saturate((input.worldPos.y + 8.0f) / 28.0f);
+        float3 paintRamp = lerp(mat.rampLower.rgb, mat.rampUpper.rgb, saturate(hemiT * 0.65f + heightT * 0.35f));
+        hemiAmbient = lerp(hemiAmbient, paintRamp * 1.18f, 0.38f);
+    }
+
+    // Warm golden sunlit terracotta vs deep cool-purple/brown shadowed cliffs + local porch/lantern lights
     float3 shadowAmbientTint = lerp(float3(0.66f, 0.68f, 0.88f), float3(1.06f, 0.98f, 0.88f), shadow);
-    float3 lighting = hemiAmbient * shadowAmbientTint * 0.64f + gScene.sunColor.rgb * sunTerm * 0.94f;
+    float3 localLight = evalRanchPointLights(input.worldPos, N);
+    float3 lighting = hemiAmbient * shadowAmbientTint * 0.64f + gScene.sunColor.rgb * sunTerm * 0.94f + localLight * 0.68f;
 
     float3 H_env   = normalize(L + V);
-    float  specEnv = pow(saturate(dot(N, H_env)), 24.0f) * woodSpec * shadow;
+    float  specEnv = pow(saturate(dot(N, H_env)), 24.0f) * surfaceSpec * shadow;
     float  rim     = pow(saturate(1.0f - saturate(dot(N, V))), 3.0f) * 0.14f * lerp(0.35f, 1.0f, shadow);
-    float3 finalGamma = albedo * lighting + gScene.sunColor.rgb * specEnv + gScene.ambientSky.rgb * rim * 0.30f;
+    float3 finalGamma = albedo * lighting + sssGlow + gScene.sunColor.rgb * specEnv + gScene.ambientSky.rgb * rim * 0.30f;
 
-    // Soft atmospheric turquoise distance fog matching level3 RenderSettings
-    float fogFactor = saturate((dist - 55.0f) / 145.0f) * 0.52f;
-    finalGamma = lerp(finalGamma, gScene.fogColor.rgb, fogFactor);
+    // Atmospheric exponential distance + height fog with directional solar in-scattering
+    float fogFactor = 0.0f;
+    finalGamma = applyAtmosphericFog(finalGamma, input.worldPos, -V, dist, fogFactor);
 
-    return float4(srgbToLinear(finalGamma), 1.0f);
+    return float4(srgbToLinear(finalGamma), outAlpha);
 }

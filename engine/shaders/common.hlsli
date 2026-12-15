@@ -12,12 +12,17 @@ static const uint SAMPLER_CLAMP  = 1;
 struct SceneUniforms {
     float4x4 viewProj;
     float4x4 invViewProj;
-    float4   cameraPosTime;    // xyz = cameraPos, w = time (seconds)
-    float4   ambientSky;       // rgb = exact RenderDoc 2*cb2[0] = (0.8392, 0.6980, 0.5216) in Gamma space
-    float4   ambientGround;    // rgb = warm ground bounce
-    float4   sunDirIntensity;  // xyz = normalized direction TO sun, w = intensity
-    float4   sunColor;         // rgb = sun tint in Gamma space
-    float4   fogColor;         // rgb = horizon/fog tint
+    float4   cameraPosTime;          // xyz = cameraPos, w = time (seconds)
+    float4   ambientSky;             // rgb = exact RenderDoc 2*cb2[0] = (0.8392, 0.6980, 0.5216) in Gamma space
+    float4   ambientGround;          // rgb = warm ground bounce
+    float4   sunDirIntensity;        // xyz = normalized direction TO sun, w = intensity
+    float4   sunColor;               // rgb = sun tint in Gamma space
+    float4   fogColor;               // rgb = horizon/fog tint
+    float4   skyZenith;              // rgb = zenith color, w = dayTimeHours (0..24)
+    float4   skyHorizon;             // rgb = horizon color, w = nightFactor (0..1)
+    float4   fogParams;              // x = density, y = startDist, z = heightBase, w = heightFalloff
+    float4   pointLightPosRadius[4]; // xyz = worldPos, w = radius (0 = disabled)
+    float4   pointLightColor[4];     // rgb = color (Gamma), w = intensity
 };
 
 struct ObjectData {
@@ -101,6 +106,44 @@ float3 srgbToLinear(float3 srgb) {
 
 float4 sampleBindless(uint texIdx, uint samplerIdx, float2 uv) {
     return gTextures[NonUniformResourceIndex(texIdx)].Sample(gSamplers[samplerIdx], uv);
+}
+
+// Atmospheric exponential distance + height fog with directional solar in-scattering (Gamma space)
+float3 applyAtmosphericFog(float3 colGamma, float3 worldPos, float3 viewDirFromCam, float dist, out float outFogFactor) {
+    float startDist  = gScene.fogParams.y;
+    float d          = max(dist - startDist, 0.0f);
+    float distFog    = 1.0f - exp(-d * gScene.fogParams.x);
+    float heightAbove = max(worldPos.y - gScene.fogParams.z, 0.0f);
+    float heightMod   = lerp(0.58f, 1.15f, exp(-heightAbove * gScene.fogParams.w));
+    float fogFactor   = saturate(distFog * heightMod) * 0.68f;
+    outFogFactor      = fogFactor;
+
+    float3 sunDir     = normalize(gScene.sunDirIntensity.xyz);
+    float  sunAlign   = saturate(dot(viewDirFromCam, sunDir));
+    float  inScatter  = pow(sunAlign, 6.0f) * (1.0f - gScene.skyHorizon.w * 0.85f);
+    float3 fogTint    = lerp(gScene.fogColor.rgb, gScene.sunColor.rgb * 1.08f, saturate(inScatter * 0.52f));
+    return lerp(colGamma, fogTint, fogFactor);
+}
+
+// Evaluates up to 4 local ranch point lights (porch lamp, lanterns, market) in Gamma space
+float3 evalRanchPointLights(float3 worldPos, float3 N) {
+    float3 acc = float3(0.0f, 0.0f, 0.0f);
+    [unroll]
+    for (uint i = 0u; i < 4u; ++i) {
+        float radius = gScene.pointLightPosRadius[i].w;
+        if (radius <= 0.01f) continue;
+        float3 toL   = gScene.pointLightPosRadius[i].xyz - worldPos;
+        float  d2    = dot(toL, toL);
+        float  r2    = radius * radius;
+        if (d2 >= r2) continue;
+        float  d     = sqrt(max(d2, 1e-5f));
+        float3 Ldir  = toL / d;
+        float  ndotl = saturate(dot(N, Ldir) * 0.72f + 0.28f); // soft stylized wrap diffuse
+        float  atten = saturate(1.0f - d / radius);
+        atten *= atten;
+        acc += gScene.pointLightColor[i].rgb * (gScene.pointLightColor[i].w * atten * ndotl);
+    }
+    return acc;
 }
 
 #endif // SLIME_COMMON_HLSLI

@@ -2,6 +2,7 @@
 
 #include "core/Log.hpp"
 #include "gameplay/PlayerController.hpp"
+#include "sim/SlimeECS.hpp"
 
 #include <cmath>
 
@@ -81,6 +82,57 @@ namespace slime {
         checkNear("DownwardExtraGravity below hoverY", computeJetpackDownwardExtraGravity(5.0f, 6.8f, 3.0f), 0.0f, 1e-6f);
         checkNear("DownwardExtraGravity above hoverY (fast)", computeJetpackDownwardExtraGravity(8.8f, 6.8f, 2.0f), 2.0f * 0.1f * 2.0f, 1e-5f);
         checkNear("DownwardExtraGravity above hoverY (clamped 0.5)", computeJetpackDownwardExtraGravity(8.8f, 6.8f, 0.1f), 2.0f * 0.1f * 0.5f, 1e-5f);
+    }
+
+    // Test 5: 1:1 RubberBoneEffect (RubberType.Slime preset #5) equilibrium viscous sag = -sqrt(gravity * 0.1 / stiffness) = -sqrt(0.02)
+    {
+        ArenaAllocator perm;
+        ArenaAllocator scratch;
+        (void)perm.init(4u * 1024u * 1024u);
+        (void)scratch.init(1u * 1024u * 1024u);
+        SlimeWorldSoA world;
+        (void)world.init(perm);
+        HeightGrid flatGround; // empty -> y=0, n=(0,1,0)
+        PlayerController dummyPlayer;
+        SlimeSolver solver;
+
+        world.spawn(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, SlimePhysicsConstants::RADIUS, 0u);
+        world.moveMode[0]        = 0u; // IDLE so only gravity + RubberBoneEffect act
+        world.modeChangeTimer[0] = 100.0f;
+
+        // Tilt slime 45 deg around X to verify KeepUpright rights it back to upright!
+        const f32 halfAng = 0.39269908f; // 45 deg / 2
+        world.quatX[0] = std::sin(halfAng);
+        world.quatY[0] = 0.0f;
+        world.quatZ[0] = 0.0f;
+        world.quatW[0] = std::cos(halfAng);
+
+        for (int step = 0; step < 300; ++step) {
+            solver.step(world, scratch, flatGround, dummyPlayer, 1.0f / 60.0f, glm::vec3(0.0f));
+        }
+
+        // Exact RubberBoneEffect equilibrium: diff * min(1, |diff|) = gravity * 0.1 = 0.02 => offset.y = -sqrt(0.02)
+        const f32 expectedSag = -std::sqrt(SlimePhysicsConstants::RUBBER_GRAVITY * 0.1f / SlimePhysicsConstants::RUBBER_STIFFNESS);
+        checkNear("RubberBoneEffect (Slime) Equilibrium Sag (-sqrt(0.02))", world.rubOffY[0], expectedSag, 5e-3f);
+
+        // Verify KeepUpright restored slime upright (up.y = 1 - 2*(qx^2 + qz^2) -> 1.0)
+        const f32 upY = 1.0f - 2.0f * (world.quatX[0] * world.quatX[0] + world.quatZ[0] * world.quatZ[0]);
+        checkNear("KeepUpright (stability=0.7, speed=4.0) Restores Upright", upY, 1.0f, 1e-3f);
+
+        // Test 6: SlimeRandomMove Mode.SCOOT advances slime forward along bodyForward
+        world.moveMode[0]        = 1u; // SCOOT
+        world.modeChangeTimer[0] = 100.0f;
+        world.scootDirX[0]       = 0.0f;
+        world.scootDirZ[0]       = -1.0f; // Forward in Vulkan RH
+        const f32 startZ = world.posZ[0];
+        for (int step = 0; step < 120; ++step) {
+            solver.step(world, scratch, flatGround, dummyPlayer, 1.0f / 60.0f, glm::vec3(0.0f));
+        }
+        const f32 movedForward = startZ - world.posZ[0];
+        checkNear("SlimeRandomMove Mode.SCOOT Forward Locomotion (>0.5m in 2s)", movedForward > 0.5f ? 1.0f : 0.0f, 1.0f, 1e-5f);
+
+        perm.shutdown();
+        scratch.shutdown();
     }
 
     if (allPass) {

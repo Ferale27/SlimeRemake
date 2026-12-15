@@ -48,6 +48,11 @@ private:
         glm::vec4 sunDirIntensity{0.45f, 0.78f, -0.42f, 1.0f};
         glm::vec4 sunColor{1.0f, 0.96f, 0.88f, 1.0f};
         glm::vec4 fogColor{0.4314f, 0.8784f, 0.6902f, 0.0f};
+        glm::vec4 skyZenith{0.059f, 0.514f, 0.651f, 11.5f};
+        glm::vec4 skyHorizon{0.431f, 0.882f, 0.694f, 0.0f};
+        glm::vec4 fogParams{0.0042f, 38.0f, -2.0f, 0.045f};
+        glm::vec4 pointLightPosRadius[4]{};
+        glm::vec4 pointLightColor[4]{};
     };
 
     struct alignas(16) ObjectDataGpu {

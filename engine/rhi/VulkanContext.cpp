@@ -306,8 +306,17 @@ bool VulkanContext::pickPhysicalDevice() {
     m_presentQueueFamily  = bestQueues.present;
     m_gpuName             = bestName;
 
-    log::info("Selected GPU: '{}' (graphicsQueueFamily={}, presentQueueFamily={})",
-              m_gpuName, m_graphicsQueueFamily, m_presentQueueFamily);
+    VkPhysicalDeviceProperties selProps{};
+    vkGetPhysicalDeviceProperties(m_physicalDevice, &selProps);
+    m_timestampPeriodNs = selProps.limits.timestampPeriod;
+
+    VkPhysicalDeviceFeatures selFeats{};
+    vkGetPhysicalDeviceFeatures(m_physicalDevice, &selFeats);
+    m_samplerAnisotropy    = (selFeats.samplerAnisotropy == VK_TRUE);
+    m_maxSamplerAnisotropy = m_samplerAnisotropy ? selProps.limits.maxSamplerAnisotropy : 1.0f;
+
+    log::info("Selected GPU: '{}' (graphicsQueueFamily={}, presentQueueFamily={}, maxAniso={:.0f}x)",
+              m_gpuName, m_graphicsQueueFamily, m_presentQueueFamily, m_maxSamplerAnisotropy);
     return true;
 }
 
@@ -346,6 +355,7 @@ bool VulkanContext::createLogicalDevice() {
     feat2.pNext = &feat12;
     feat2.features.multiDrawIndirect         = VK_TRUE;
     feat2.features.drawIndirectFirstInstance = VK_TRUE;
+    feat2.features.samplerAnisotropy         = m_samplerAnisotropy ? VK_TRUE : VK_FALSE;
 
     const char* deviceExtensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
 
@@ -554,8 +564,29 @@ bool VulkanContext::createFrameSync() {
             log::error("vkCreateFence(inFlight) failed");
             return false;
         }
+        if (m_timestampPeriodNs > 0.0f) {
+            VkQueryPoolCreateInfo qpInfo{};
+            qpInfo.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qpInfo.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+            qpInfo.queryCount = GPU_TIMESTAMP_COUNT;
+            if (vkCreateQueryPool(m_device, &qpInfo, nullptr, &frame.timestampPool) != VK_SUCCESS) {
+                frame.timestampPool = VK_NULL_HANDLE;
+            }
+        }
     }
     return true;
+}
+
+void VulkanContext::writeGpuTimestamp(
+    VkCommandBuffer          cmd,
+    u32                      frameIndex,
+    u32                      slot,
+    VkPipelineStageFlagBits2 stage
+) const noexcept {
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT || slot >= GPU_TIMESTAMP_COUNT) return;
+    VkQueryPool pool = m_frames[frameIndex].timestampPool;
+    if (pool == VK_NULL_HANDLE) return;
+    vkCmdWriteTimestamp2(cmd, stage, pool, slot);
 }
 
 bool VulkanContext::drawFrame(
@@ -576,6 +607,25 @@ bool VulkanContext::drawFrame(
     if (vkWaitForFences(m_device, 1, &frame.inFlightFence, VK_TRUE, std::numeric_limits<u64>::max()) != VK_SUCCESS) {
         log::error("vkWaitForFences failed");
         return false;
+    }
+
+    if (frame.hasTimestamps && frame.timestampPool != VK_NULL_HANDLE && m_timestampPeriodNs > 0.0f) {
+        u64 ts[GPU_TIMESTAMP_COUNT]{};
+        if (vkGetQueryPoolResults(
+                m_device, frame.timestampPool, 0, GPU_TIMESTAMP_COUNT,
+                sizeof(ts), ts, sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            const f64 toMs = static_cast<f64>(m_timestampPeriodNs) * 1e-6;
+            if (ts[5] >= ts[0]) {
+                m_gpuStats.totalMs     += static_cast<f64>(ts[5] - ts[0]) * toMs;
+                if (ts[1] >= ts[0]) m_gpuStats.csmMs       += static_cast<f64>(ts[1] - ts[0]) * toMs;
+                if (ts[2] >= ts[1]) m_gpuStats.mainHdrMs   += static_cast<f64>(ts[2] - ts[1]) * toMs;
+                if (ts[3] >= ts[2]) m_gpuStats.gtaoMs      += static_cast<f64>(ts[3] - ts[2]) * toMs;
+                if (ts[4] >= ts[3]) m_gpuStats.bloomMs     += static_cast<f64>(ts[4] - ts[3]) * toMs;
+                if (ts[5] >= ts[4]) m_gpuStats.compositeMs += static_cast<f64>(ts[5] - ts[4]) * toMs;
+                ++m_gpuStats.sampleCount;
+            }
+        }
+        frame.hasTimestamps = false;
     }
 
     u32 imageIndex = 0;
@@ -614,6 +664,12 @@ bool VulkanContext::drawFrame(
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &beginInfo);
+
+    if (frame.timestampPool != VK_NULL_HANDLE) {
+        vkCmdResetQueryPool(cmd, frame.timestampPool, 0, GPU_TIMESTAMP_COUNT);
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, frame.timestampPool, 0);
+        frame.hasTimestamps = true;
+    }
 
     // Optional pre-pass (e.g., Cascaded Shadow Maps) recorded before main swapchain render pass
     if (prePassCallback) {
@@ -700,6 +756,10 @@ bool VulkanContext::drawFrame(
     }
 
     vkCmdEndRendering(cmd);
+
+    if (frame.timestampPool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, frame.timestampPool, 5);
+    }
 
     if (doScreenshot && readbackBuf.valid()) {
         VkImageMemoryBarrier2 toTransfer{};
@@ -864,6 +924,10 @@ void VulkanContext::shutdown() {
         vkDeviceWaitIdle(m_device);
 
         for (auto& frame : m_frames) {
+            if (frame.timestampPool != VK_NULL_HANDLE) {
+                vkDestroyQueryPool(m_device, frame.timestampPool, nullptr);
+                frame.timestampPool = VK_NULL_HANDLE;
+            }
             if (frame.inFlightFence != VK_NULL_HANDLE) {
                 vkDestroyFence(m_device, frame.inFlightFence, nullptr);
                 frame.inFlightFence = VK_NULL_HANDLE;

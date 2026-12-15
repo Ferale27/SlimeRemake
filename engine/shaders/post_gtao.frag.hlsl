@@ -64,35 +64,44 @@ float PSMain(FSIn input) : SV_Target0 {
     float randAngle = ign(input.position.xy) * 6.2831853f;
     float randStep  = ign(input.position.xy + float2(17.0f, 31.0f));
 
-    static const int NUM_DIRS  = 6;
+    static const int NUM_DIRS  = 4;
     static const int NUM_STEPS = 3;
     float occ = 0.0f;
 
+    // Precompute initial direction once and rotate by 90 deg per iteration (zero sin/cos inside loop!)
+    float sa, ca;
+    sincos(randAngle, sa, ca);
+    float2 unitDir = float2(ca, sa);
+    const float maxDistSq = (worldRadius * 1.6f) * (worldRadius * 1.6f);
+    const float invFalloffR = 1.0f / (worldRadius * 1.45f);
+
     [unroll]
     for (int d = 0; d < NUM_DIRS; ++d) {
-        float  ang = randAngle + (float(d) * (6.2831853f / float(NUM_DIRS)));
-        float2 dir = float2(cos(ang), sin(ang)) * uvRadius;
+        float2 dir = unitDir * uvRadius;
         float  maxElev = 0.0f;
 
         [unroll]
         for (int s = 1; s <= NUM_STEPS; ++s) {
-            float  fracS = (float(s) - 0.5f + randStep * 0.5f) / float(NUM_STEPS);
+            float  fracS = (float(s) - 0.5f + randStep * 0.5f) * (1.0f / float(NUM_STEPS));
             float2 suv   = input.uv + dir * fracS;
             if (suv.x < 0.0f || suv.x > 1.0f || suv.y < 0.0f || suv.y > 1.0f) continue;
 
             float sd = gDepth.SampleLevel(gLinearClamp, suv, 0.0f).r;
             if (sd >= 0.9998f) continue;
 
-            float3 S    = reconstructViewPos(suv, linearizeDepth(sd));
-            float3 diff = S - P;
-            float  dist = length(diff);
-            if (dist < 1e-4f || dist > worldRadius * 1.6f) continue;
+            float3 S      = reconstructViewPos(suv, linearizeDepth(sd));
+            float3 diff   = S - P;
+            float  distSq = dot(diff, diff);
+            if (distSq < 1e-8f || distSq > maxDistSq) continue;
 
-            float nd = dot(N, diff / dist) - 0.12f; // bias prevents flat-surface self-occlusion
-            float falloff = saturate(1.0f - (dist / (worldRadius * 1.45f)));
+            float invDist = rsqrt(distSq);
+            float dist    = distSq * invDist;
+            float nd      = dot(N, diff) * invDist - 0.12f;
+            float falloff = saturate(1.0f - dist * invFalloffR);
             maxElev = max(maxElev, saturate(nd) * falloff * falloff);
         }
         occ += maxElev;
+        unitDir = float2(-unitDir.y, unitDir.x); // exact 90 deg rotation (zero ALU mul!)
     }
 
     float ao = saturate(1.0f - (occ / float(NUM_DIRS)) * gPc.p1.w);

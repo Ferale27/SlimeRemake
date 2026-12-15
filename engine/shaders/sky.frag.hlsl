@@ -34,39 +34,81 @@ float fbmClouds(float2 p) {
     return v;
 }
 
+float hash31(float3 p) {
+    p = frac(p * 0.1031f);
+    p += dot(p, p.yzx + 33.33f);
+    return frac((p.x + p.y) * p.z);
+}
+
 float4 PSMain(SkyVSOut input) : SV_Target0 {
     // Reconstruct world-space view ray from Vulkan NDC
     float4 farClip  = float4(input.ndc.x, input.ndc.y, 1.0f, 1.0f);
     float4 farWorld = mul(gScene.invViewProj, farClip);
     float3 dir      = normalize(farWorld.xyz / farWorld.w - gScene.cameraPosTime.xyz);
 
-    // Exact level3 SkyboxDyno colors: _SkyColor=(0.059, 0.514, 0.651), _HorizonColor=(0.431, 0.882, 0.694)
-    float3 zenithCol  = float3(0.059f, 0.514f, 0.651f);
-    float3 midSkyCol  = float3(0.140f, 0.720f, 0.740f);
-    float3 horizonCol = float3(0.431f, 0.882f, 0.694f);
-    float3 groundCol  = float3(0.431f, 0.780f, 0.680f);
+    float  nightFactor = gScene.skyHorizon.w;
+    float3 zenithCol   = gScene.skyZenith.rgb;
+    float3 horizonCol  = gScene.skyHorizon.rgb;
+    float3 midSkyCol   = lerp(horizonCol, zenithCol, 0.52f);
+    float3 groundCol   = horizonCol * 0.88f;
 
     float h = dir.y;
     float3 sky = (h >= 0.0f)
-        ? lerp(horizonCol, lerp(midSkyCol, zenithCol, pow(saturate(h), 0.75f)), smoothstep(0.0f, 0.58f, h))
+        ? lerp(horizonCol, lerp(midSkyCol, zenithCol, pow(saturate(h), 0.72f)), smoothstep(0.0f, 0.56f, h))
         : lerp(horizonCol, groundCol, smoothstep(0.0f, -0.35f, h));
 
-    // Soft stylized drifting Far, Far Range clouds (no hard diagonal seams)
+    // Soft warm horizon atmospheric haze band
+    float3 sunDir = normalize(gScene.sunDirIntensity.xyz);
+    float  sunDot = saturate(dot(dir, sunDir));
+    float  hazeBand = exp(-abs(h) * 7.5f) * (1.0f - nightFactor * 0.65f);
+    sky = lerp(sky, lerp(horizonCol, gScene.sunColor.rgb * 1.08f, pow(sunDot, 3.0f) * 0.55f), hazeBand * 0.35f);
+
+    // Subtle twinkling stars visible at twilight/night
+    if (nightFactor > 0.05f && h > 0.02f) {
+        float3 cell = floor(dir * 190.0f);
+        float  rnd  = hash31(cell);
+        if (rnd > 0.992f) {
+            float twinkle = 0.65f + 0.35f * sin(gScene.cameraPosTime.w * 2.4f + rnd * 120.0f);
+            float starAmt = smoothstep(0.02f, 0.22f, h) * nightFactor * twinkle;
+            sky += float3(0.85f, 0.92f, 1.00f) * starAmt * 0.95f;
+        }
+    }
+
+    // Iconic Far, Far Range distant ringed planet softly blended into the upper sky
+    float3 planetDir = normalize(float3(-0.56f, 0.44f, -0.70f));
+    float  pCos      = dot(dir, planetDir);
+    if (pCos > 0.988f && h > 0.05f) {
+        float  pEdge   = smoothstep(0.9905f, 0.9916f, pCos);
+        float3 pRight  = normalize(cross(float3(0.0f, 1.0f, 0.0f), planetDir));
+        float3 pUp     = cross(planetDir, pRight);
+        float2 pLocal  = float2(dot(dir - planetDir, pRight), dot(dir - planetDir, pUp)) * 7.8f;
+        float  pLit    = saturate(dot(normalize(float3(pLocal.x, pLocal.y, 0.7f)), sunDir) * 0.65f + 0.45f);
+        float  pBands  = 0.88f + 0.12f * sin(pLocal.y * 8.5f + pLocal.x * 2.0f);
+        float3 pCol    = lerp(zenithCol * 1.15f, float3(0.95f, 0.78f, 0.72f), pLit * pBands);
+        float  pAlpha  = pEdge * lerp(0.32f, 0.62f, nightFactor);
+        sky = lerp(sky, pCol, pAlpha);
+    }
+
+    // Soft stylized drifting Far, Far Range clouds with directional solar silver-lining
     if (h > 0.01f) {
         float2 cloudUv = dir.xz / (h + 0.30f) * 0.85f + float2(gScene.cameraPosTime.w * 0.005f, gScene.cameraPosTime.w * 0.002f);
         float  n       = fbmClouds(cloudUv);
-        float  cloud   = smoothstep(0.52f, 0.67f, n) * smoothstep(0.01f, 0.16f, h) * smoothstep(0.85f, 0.28f, h);
-        float3 cloudCol = lerp(float3(0.58f, 0.92f, 0.86f), float3(0.86f, 0.98f, 0.94f), smoothstep(0.55f, 0.76f, n));
-        sky = lerp(sky, cloudCol, cloud * 0.75f);
+        float  nSun    = fbmClouds(cloudUv + sunDir.xz * 0.14f);
+        float  cloud   = smoothstep(0.50f, 0.67f, n) * smoothstep(0.01f, 0.16f, h) * smoothstep(0.86f, 0.26f, h);
+        float  litEdge = saturate((n - nSun) * 2.8f + 0.55f);
+        float3 cloudDark = lerp(horizonCol * 0.88f, zenithCol * 0.75f, nightFactor);
+        float3 cloudLit  = lerp(float3(0.92f, 0.99f, 0.96f), gScene.sunColor.rgb * 1.08f, 0.35f);
+        cloudLit = lerp(cloudLit, float3(0.36f, 0.46f, 0.62f), nightFactor);
+        float3 cloudCol  = lerp(cloudDark, cloudLit, saturate(litEdge * 0.70f + pow(sunDot, 4.0f) * 0.45f));
+        sky = lerp(sky, cloudCol, cloud * lerp(0.76f, 0.42f, nightFactor));
     }
 
-    // Warm sun halo & soft HDR sun disc (triggers soft Dual-Kawase Bloom)
-    float3 sunDir  = normalize(gScene.sunDirIntensity.xyz);
-    float  sunDot  = saturate(dot(dir, sunDir));
-    float  sunHalo = pow(sunDot, 12.0f) * 0.24f;
+    // Warm sun/moon halo & soft HDR celestial disc (triggers soft Dual-Kawase Bloom)
+    float  sunHalo = pow(sunDot, 10.0f) * lerp(0.28f, 0.14f, nightFactor);
     float  sunDisc = smoothstep(0.9965f, 0.9988f, sunDot);
     sky += gScene.sunColor.rgb * sunHalo;
 
-    float3 hdrSky = srgbToLinear(sky) + float3(2.4f, 2.0f, 1.3f) * sunDisc;
+    float3 discHdr = lerp(float3(2.4f, 2.0f, 1.3f), float3(0.95f, 1.15f, 1.55f), nightFactor);
+    float3 hdrSky  = srgbToLinear(sky) + discHdr * sunDisc;
     return float4(hdrSky, 1.0f);
 }

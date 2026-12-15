@@ -14,9 +14,15 @@
    - Extraídas `window_interior_curtains`, `window_interior_shelf`, `window_interior_blinds` y `window_interior_depth` en `extract_ranch.py` para **Interior Parallax Mapping 3D** en 2 capas dentro de las ventanas de la casa.
    - `sky.frag.hlsl` con colores exactos de `SkyboxDyno` y nubes Perlin 2D sin costuras; animación de viento suave en `ranch_world.vert.hlsl` para matojos de hierba y árboles.
 4. **Verificación y Benchmarks (Core Ultra 7 265K + RTX 3060 12 GB)**:
-   - 22 shaders `.spv` compilados con `dxc -WX`; **124 texturas Bindless** cargadas.
-   - `--smoke-test --stress-test` (Debug y Release) + `--phase2-viewer --smoke-test`: **0 errores y 0 warnings** de `VK_LAYER_KHRONOS_validation`.
-   - **Benchmark Release (300 frames)**: **491.1 FPS** (250 slimes) | **291.0 FPS** (5.000 slimes simultáneos con CSM 3×2048² + MSAA 4× + HDR + GTAO + Bloom).
+   - 22 shaders `.spv` compilados con `dxc -WX -O3`; **124 texturas Bindless** cargadas.
+   - `--test-physics` (9/9 PASS), `--smoke-test --stress-test` + `--phase2-viewer --smoke-test`: **0 errores y 0 warnings** de `VK_LAYER_KHRONOS_validation`.
+   - **Pase de Optimización Profunda (CPU + GPU)**:
+     - **GPU Timestamp Profiling** por pase (`VulkanContext::writeGpuTimestamp`) integrado en el loop principal.
+     - **CPU `SlimeSolver`** (`SlimeSolver.cpp`): grid espacial 2D denso en caché L1 (`48×48`, 18 KB, 3 rangos lineales contiguos sin pointer chasing) + `HeightGrid::sampleHeightOnly` + `fastAtan2` + worker pool persistente (8 hilos, colisiones Jacobi lock-free): **`1.787 ms → 0.233 ms` (7.7× más rápido)** en 5.000 slimes.
+     - **GPU Render & Shaders**: Frustum/CSM culling en `RanchWorld` (4 slots indirectos), escritura directa al SSBO de slimes (sin copia staging), CSM `D16_UNORM` + PCF 4-tap hardware + caché de Cascada 2 cada 4 frames, orden Early-Z (`Slime Bodies → Ranch → Skybox → Slime Faces` con `depthWrite=false`), axis-skipping triplanar en `Recolor x8`, skip de base/topper en `upMask` extremo, GTAO 4-dir sin trigonométricas + Blur bilateral 3×3 sin `exp()`, batching de `vkCmdPipelineBarrier2` y Release `/Oi /Ot /GL /LTCG` + `dxc -O3`.
+   - **Benchmark Release Final (300 frames, 1280×720, MSAA 4× + HDR + CSM 3×2048² + GTAO + Bloom)**:
+     - **250 slimes**: **502.3 FPS → 666.2–672.4 FPS (+33%)** (`GPU Total: 1.962 → 1.458 ms`, `Solver: 0.017–0.020 ms`).
+     - **5.000 slimes**: **302.8 FPS → 449.3 FPS (+48.4%)** (`GPU Total: 3.281 → 2.204 ms`, `Solver: 1.787 → 0.233 ms`).
 
 ---
 

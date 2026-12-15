@@ -24,7 +24,8 @@ constexpr u32 FACE_MAT_PINK_MOUTH  = 1;
 constexpr u32 FACE_MAT_TABBY_EYES  = 2;
 constexpr u32 FACE_MAT_TABBY_MOUTH = 3;
 
-constexpr f32 FACE_LOD_MAX_DIST_SQ = 45.0f * 45.0f;
+constexpr f32 FACE_LOD_MAX_DIST_SQ = 32.0f * 32.0f;
+constexpr f32 CSM0_SLIME_DIST_SQ   = 21.0f * 21.0f;
 constexpr f32 SHADOW_NEAR_KEEP_SQ  = 16.0f * 16.0f;
 
 struct FrustumPlanes {
@@ -156,7 +157,6 @@ bool RanchScene::init(
         log::error("RanchScene: SlimeWorldSoA init failed");
         return false;
     }
-    m_packedInstances.reserve(SlimeWorldSoA::MAX_SLIMES);
 
     // 2. Init BindlessHeap & Real Ranch World (Megabuffer + Multi-Draw Indirect)
     if (!m_bindless.init(vk)) {
@@ -247,7 +247,7 @@ bool RanchScene::createShadowResources(VulkanContext& vk) {
     VkImageCreateInfo imgInfo{};
     imgInfo.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     imgInfo.imageType     = VK_IMAGE_TYPE_2D;
-    imgInfo.format        = VK_FORMAT_D32_SFLOAT;
+    imgInfo.format        = SHADOW_FORMAT;
     imgInfo.extent        = {SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, 1};
     imgInfo.mipLevels     = 1;
     imgInfo.arrayLayers   = SHADOW_CASCADES;
@@ -268,7 +268,7 @@ bool RanchScene::createShadowResources(VulkanContext& vk) {
     arrayViewInfo.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     arrayViewInfo.image                           = m_shadowImage;
     arrayViewInfo.viewType                        = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    arrayViewInfo.format                          = VK_FORMAT_D32_SFLOAT;
+    arrayViewInfo.format                          = SHADOW_FORMAT;
     arrayViewInfo.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_DEPTH_BIT;
     arrayViewInfo.subresourceRange.baseMipLevel   = 0;
     arrayViewInfo.subresourceRange.levelCount     = 1;
@@ -285,7 +285,7 @@ bool RanchScene::createShadowResources(VulkanContext& vk) {
         layerViewInfo.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         layerViewInfo.image                           = m_shadowImage;
         layerViewInfo.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
-        layerViewInfo.format                          = VK_FORMAT_D32_SFLOAT;
+        layerViewInfo.format                          = SHADOW_FORMAT;
         layerViewInfo.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_DEPTH_BIT;
         layerViewInfo.subresourceRange.baseMipLevel   = 0;
         layerViewInfo.subresourceRange.levelCount     = 1;
@@ -317,7 +317,7 @@ bool RanchScene::createShadowResources(VulkanContext& vk) {
         return false;
     }
 
-    log::info("CSM Shadow Map ready: {} cascades x {}x{} D32_SFLOAT (PCF 3x3)",
+    log::info("CSM Shadow Map ready: {} cascades x {}x{} D16_UNORM (4-tap HW PCF)",
               SHADOW_CASCADES, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
     return true;
 }
@@ -496,7 +496,7 @@ bool RanchScene::createPipelines(VulkanContext& vk, const std::filesystem::path&
         d.vertSpvPath       = shadersDir / "shadow_ranch.vert.hlsl.spv";
         d.layout            = m_pipelineLayout;
         d.colorFormat       = VK_FORMAT_UNDEFINED;
-        d.depthFormat       = VK_FORMAT_D32_SFLOAT;
+        d.depthFormat       = SHADOW_FORMAT;
         d.vertexInput       = VertexInputKind::PositionOnly;
         d.depthTest         = true;
         d.depthWrite        = true;
@@ -513,8 +513,8 @@ bool RanchScene::createPipelines(VulkanContext& vk, const std::filesystem::path&
         d.vertSpvPath       = shadersDir / "shadow_slime.vert.hlsl.spv";
         d.layout            = m_pipelineLayout;
         d.colorFormat       = VK_FORMAT_UNDEFINED;
-        d.depthFormat       = VK_FORMAT_D32_SFLOAT;
-        d.vertexInput       = VertexInputKind::PositionOnly;
+        d.depthFormat       = SHADOW_FORMAT;
+        d.vertexInput       = VertexInputKind::SlimeShadow;
         d.depthTest         = true;
         d.depthWrite        = true;
         d.depthCompare      = VK_COMPARE_OP_LESS_OR_EQUAL;
@@ -534,8 +534,9 @@ bool RanchScene::createPipelines(VulkanContext& vk, const std::filesystem::path&
         d.depthFormat    = depthFmt;
         d.blendMode      = BlendMode::Opaque;
         d.vertexInput    = VertexInputKind::None;
-        d.depthTest      = false;
+        d.depthTest      = true;
         d.depthWrite     = false;
+        d.depthCompare   = VK_COMPARE_OP_LESS_OR_EQUAL;
         d.cullMode       = VK_CULL_MODE_NONE;
         d.samples        = msaa;
         if (!createGraphicsPipeline(device, d, m_skyPipeline)) return false;
@@ -553,8 +554,9 @@ bool RanchScene::createPipelines(VulkanContext& vk, const std::filesystem::path&
         d.depthTest    = true;
         d.depthWrite   = true;
         d.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
-        d.cullMode     = VK_CULL_MODE_BACK_BIT;
-        d.samples      = msaa;
+        d.cullMode        = VK_CULL_MODE_BACK_BIT;
+        d.samples         = msaa;
+        d.alphaToCoverage = true;
         if (!createGraphicsPipeline(device, d, m_ranchWorldPipeline)) return false;
     }
 
@@ -566,7 +568,7 @@ bool RanchScene::createPipelines(VulkanContext& vk, const std::filesystem::path&
         d.colorFormat  = colorFmt;
         d.depthFormat  = depthFmt;
         d.blendMode    = BlendMode::Opaque;
-        d.vertexInput  = VertexInputKind::SlimeBody;
+        d.vertexInput  = VertexInputKind::SlimeBodyInst;
         d.depthTest    = true;
         d.depthWrite   = true;
         d.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
@@ -585,7 +587,7 @@ bool RanchScene::createPipelines(VulkanContext& vk, const std::filesystem::path&
         d.blendMode    = BlendMode::PremultipliedAlpha;
         d.vertexInput  = VertexInputKind::SlimeFace;
         d.depthTest    = true;
-        d.depthWrite   = true;
+        d.depthWrite   = false;
         d.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
         d.cullMode     = VK_CULL_MODE_BACK_BIT;
         d.samples      = msaa;
@@ -602,11 +604,28 @@ bool RanchScene::createPipelines(VulkanContext& vk, const std::filesystem::path&
         d.blendMode    = BlendMode::PremultipliedAlpha;
         d.vertexInput  = VertexInputKind::SlimeFace;
         d.depthTest    = true;
-        d.depthWrite   = true;
+        d.depthWrite   = false;
         d.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
         d.cullMode     = VK_CULL_MODE_BACK_BIT;
         d.samples      = msaa;
         if (!createGraphicsPipeline(device, d, m_slimeEyesInstPipeline)) return false;
+    }
+
+    {
+        GraphicsPipelineDesc d{};
+        d.vertSpvPath  = shadersDir / "ambient_particles.vert.hlsl.spv";
+        d.fragSpvPath  = shadersDir / "ambient_particles.frag.hlsl.spv";
+        d.layout       = m_pipelineLayout;
+        d.colorFormat  = colorFmt;
+        d.depthFormat  = depthFmt;
+        d.blendMode    = BlendMode::Additive;
+        d.vertexInput  = VertexInputKind::None;
+        d.depthTest    = true;
+        d.depthWrite   = false;
+        d.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
+        d.cullMode     = VK_CULL_MODE_NONE;
+        d.samples      = msaa;
+        if (!createGraphicsPipeline(device, d, m_ambientParticlesPipe)) return false;
     }
 
     return true;
@@ -614,6 +633,8 @@ bool RanchScene::createPipelines(VulkanContext& vk, const std::filesystem::path&
 
 void RanchScene::update(Window& window, const FrameInput& input, f32 dt) {
     m_time += dt;
+    // Authentic Slime Rancher TimeDirector pacing: 1 game hour per 60 real seconds (24 min/day)
+    m_timeOfDayHours = std::fmod(m_timeOfDayHours + dt / 60.0f, 24.0f);
 
     if (input.pressedTab) {
         m_mouseLookActive = !m_mouseLookActive;
@@ -657,8 +678,11 @@ void RanchScene::update(Window& window, const FrameInput& input, f32 dt) {
             if (s.typeId == 0) pinkAmmo  += s.count;
             else               tabbyAmmo += s.count;
         }
+        const u32 clockH = static_cast<u32>(m_timeOfDayHours) % 24u;
+        const u32 clockM = static_cast<u32>((m_timeOfDayHours - std::floor(m_timeOfDayHours)) * 60.0f) % 60u;
         const std::string title = std::format(
-            "SlimeEngine Ranch 1:1 | Slimes: {}/{} (Faces:{}) | {:.0f} FPS ({:.2f} ms | AVX2: {:.2f} ms) | Energy: {:.0f}% | Vac[P:{} T:{}]",
+            "SlimeEngine Ranch 1:1 | {:02d}:{:02d} | Slimes: {}/{} (Faces:{}) | {:.0f} FPS ({:.2f} ms | AVX2: {:.2f} ms) | Energy: {:.0f}% | Vac[P:{} T:{}]",
+            clockH, clockM,
             m_pinkCount + m_tabbyCount, m_slimes.count, m_pinkNearCount + m_tabbyNearCount,
             fps, frameMs, m_lastSolverMs, m_player.energy(), pinkAmmo, tabbyAmmo
         );
@@ -672,7 +696,7 @@ bool RanchScene::ensurePostSize(VulkanContext& vk, VkExtent2D extent) {
     return m_postProcess.ensureSize(vk, extent);
 }
 
-void RanchScene::renderShadowPass(VkCommandBuffer cmd, u32 frameIndex, VkExtent2D extent) {
+void RanchScene::renderShadowPass(const VulkanContext& vk, VkCommandBuffer cmd, u32 frameIndex, VkExtent2D extent) {
     PerFrameGpu& fg = m_frameGpu[frameIndex];
 
     const glm::vec3 eyePos = m_player.eyePosition();
@@ -688,44 +712,116 @@ void RanchScene::renderShadowPass(VkCommandBuffer cmd, u32 frameIndex, VkExtent2
 
     const glm::mat4 viewProj = proj * view;
 
-    // 1. Update per-frame Scene UBO
+    // 1. Update per-frame Scene UBO with SkyboxDyno Day/Night cycle + Atmospheric Fog + Local Point Lights
+    //    At m_timeOfDayHours == 11.5 (start), reproduces exact level3 midday lighting 1:1.
+    const f32 tod = m_timeOfDayHours;
+    // Sun elevation: rises ~06:00, peaks ~12:00, sets ~18:00
+    const f32 sunAngleRad = ((tod - 6.0f) / 12.0f) * 3.14159265f;
+    const f32 sunSin      = std::sin(sunAngleRad);
+    const f32 sunCos      = std::cos(sunAngleRad);
+    const f32 dayFactor   = std::clamp((sunSin + 0.12f) / 0.32f, 0.0f, 1.0f);
+    const f32 nightFactor = 1.0f - dayFactor;
+    const f32 goldenHour  = std::clamp(1.0f - std::abs(sunSin - 0.14f) / 0.34f, 0.0f, 1.0f);
+
+    // Direction to active celestial light (sun by day, moon by night; kept above horizon for clean CSM shadows)
+    glm::vec3 celestialDir = (dayFactor > 0.05f)
+        ? glm::normalize(glm::vec3(0.42f + 0.45f * sunCos, std::max(0.22f, 0.72f * std::max(sunSin, 0.0f) + 0.08f), -0.55f))
+        : glm::normalize(glm::vec3(-0.38f, 0.58f, -0.52f));
+
+    const glm::vec3 middayZenith{0.059f, 0.514f, 0.651f};
+    const glm::vec3 middayHorizon{0.431f, 0.882f, 0.694f};
+    const glm::vec3 goldenZenith{0.18f, 0.36f, 0.58f};
+    const glm::vec3 goldenHorizon{0.96f, 0.58f, 0.40f};
+    const glm::vec3 nightZenith{0.035f, 0.065f, 0.18f};
+    const glm::vec3 nightHorizon{0.085f, 0.20f, 0.32f};
+
+    glm::vec3 skyZenith  = glm::mix(middayZenith,  goldenZenith,  goldenHour * 0.75f);
+    glm::vec3 skyHorizon = glm::mix(middayHorizon, goldenHorizon, goldenHour * 0.85f);
+    skyZenith  = glm::mix(skyZenith,  nightZenith,  nightFactor);
+    skyHorizon = glm::mix(skyHorizon, nightHorizon, nightFactor);
+
+    const glm::vec3 middaySunCol{0.96f, 0.82f, 0.58f};
+    const glm::vec3 goldenSunCol{1.00f, 0.62f, 0.34f};
+    const glm::vec3 moonCol{0.45f, 0.62f, 0.88f};
+    glm::vec3 sunCol = glm::mix(glm::mix(middaySunCol, goldenSunCol, goldenHour * 0.80f), moonCol, nightFactor);
+    const f32 sunIntensity = glm::mix(glm::mix(1.00f, 0.92f, goldenHour), 0.36f, nightFactor);
+
+    const glm::vec3 baseAmbSky = glm::vec3(m_lighting.ambientSky);
+    const glm::vec3 nightAmbSky{0.24f, 0.30f, 0.46f};
+    const glm::vec3 goldenAmbSky{0.92f, 0.64f, 0.46f};
+    glm::vec3 ambSky = glm::mix(glm::mix(baseAmbSky, goldenAmbSky, goldenHour * 0.45f), nightAmbSky, nightFactor);
+
+    const glm::vec3 baseFog = glm::vec3(m_lighting.fogColor);
+    glm::vec3 fogCol = glm::mix(glm::mix(baseFog, goldenHorizon * 0.92f, goldenHour * 0.65f), nightHorizon * 0.85f, nightFactor);
+
     SceneUniformsGpu sceneUbo{};
     sceneUbo.viewProj        = viewProj;
     sceneUbo.invViewProj     = glm::inverse(viewProj);
     sceneUbo.cameraPosTime   = {eyePos.x, eyePos.y, eyePos.z, m_time};
-    sceneUbo.ambientSky      = m_lighting.ambientSky;
-    sceneUbo.ambientGround   = m_lighting.ambientGround;
-    sceneUbo.sunDirIntensity = {0.42f, 0.72f, -0.55f, 1.00f};
-    sceneUbo.sunColor        = {0.96f, 0.82f, 0.58f, 1.0f};
-    sceneUbo.fogColor        = m_lighting.fogColor;
+    sceneUbo.ambientSky      = {ambSky, 1.0f};
+    sceneUbo.ambientGround   = {glm::mix(glm::vec3(m_lighting.ambientGround), nightAmbSky * 0.75f, nightFactor), 1.0f};
+    sceneUbo.sunDirIntensity = {celestialDir.x, celestialDir.y, celestialDir.z, sunIntensity};
+    sceneUbo.sunColor        = {sunCol, 1.0f};
+    sceneUbo.fogColor        = {fogCol, 0.0f};
+    sceneUbo.skyZenith       = {skyZenith, tod};
+    sceneUbo.skyHorizon      = {skyHorizon, nightFactor};
+    sceneUbo.fogParams       = {0.0042f, 38.0f, -2.0f, 0.045f};
+
+    // Local Ranch Point Lights (warm porch lamp, wooden arch lantern, market glow, garden lantern)
+    const f32 lampBoost = glm::mix(0.45f, 1.45f, std::max(nightFactor, goldenHour * 0.65f));
+    sceneUbo.pointLightPosRadius[0] = {  7.5f, 4.4f, -15.5f, 14.0f}; // Ranch House porch lamp
+    sceneUbo.pointLightColor[0]     = {  1.00f, 0.78f, 0.42f, 1.05f * lampBoost};
+    sceneUbo.pointLightPosRadius[1] = {-13.5f, 5.2f, -13.0f, 12.0f}; // Left wooden arch light strip
+    sceneUbo.pointLightColor[1]     = {  0.96f, 0.84f, 0.56f, 0.75f * lampBoost};
+    sceneUbo.pointLightPosRadius[2] = { 19.0f, 4.5f,  -8.0f, 14.0f}; // Right ranch / market area lantern
+    sceneUbo.pointLightColor[2]     = {  0.72f, 0.92f, 1.00f, 0.65f * lampBoost};
+    sceneUbo.pointLightPosRadius[3] = { -2.0f, 3.2f, -10.5f, 10.0f}; // Courtyard porch bounce
+    sceneUbo.pointLightColor[3]     = {  1.00f, 0.80f, 0.50f, 0.42f * lampBoost};
+
     std::memcpy(fg.sceneUbo.mappedPtr, &sceneUbo, sizeof(sceneUbo));
 
-    // 2. Compute 3 stabilized CSM lightViewProj matrices & upload Shadow UBO
+    // 2. Compute stabilized CSM lightViewProj matrices (Cascade 2 cached & refreshed every 4 frames)
+    const bool updateC2 = (m_csmFrameCounter % 4u) == 0u;
+    ++m_csmFrameCounter;
+    const u32 activeCascades = updateC2 ? SHADOW_CASCADES : (SHADOW_CASCADES - 1u);
+
     ShadowUniformsGpu shadowUbo{};
     const glm::vec3 sunDir = glm::normalize(glm::vec3(sceneUbo.sunDirIntensity));
     constexpr f32 splits[4] = {0.1f, 18.0f, 55.0f, 150.0f};
-    for (u32 c = 0; c < SHADOW_CASCADES; ++c) {
+    for (u32 c = 0; c < activeCascades; ++c) {
         shadowUbo.lightViewProj[c] = computeCascadeLightViewProj(
             view, fovYRad, aspect, splits[c], splits[c + 1], sunDir, SHADOW_MAP_SIZE
         );
+        FrustumPlanes csmFrustum{};
+        csmFrustum.extract(shadowUbo.lightViewProj[c]);
+        m_ranchWorld.cullAndUpload(frameIndex, RanchWorld::PASS_CSM0 + c, csmFrustum.p);
+    }
+    if (updateC2) {
+        m_cachedCsm2VP = shadowUbo.lightViewProj[2];
+    } else {
+        shadowUbo.lightViewProj[2] = m_cachedCsm2VP;
     }
     shadowUbo.cascadeSplits = {splits[1], splits[2], splits[3], static_cast<f32>(SHADOW_MAP_SIZE)};
     std::memcpy(fg.shadowUbo.mappedPtr, &shadowUbo, sizeof(shadowUbo));
 
-    // 3. Frustum Culling + Near/Far Face LOD bucketing in CPU (single pass over SoA)
+    // 3. Frustum Culling for RanchWorld (Main) + Slimes (C0 | Near | Far) with direct SSBO write
     FrustumPlanes frustum{};
     frustum.extract(viewProj);
+    m_ranchWorld.cullAndUpload(frameIndex, RanchWorld::PASS_MAIN, frustum.p);
 
+    m_pinkC0Count    = 0;
     m_pinkNearCount  = 0;
     m_pinkCount      = 0;
+    m_tabbyC0Count   = 0;
     m_tabbyNearCount = 0;
     m_tabbyCount     = 0;
 
+    u32 pinkMidCount  = 0;
     u32 pinkFarCount  = 0;
+    u32 tabbyMidCount = 0;
     u32 tabbyFarCount = 0;
 
-    // Temporary visibility/LOD flags in scratch-sized static/member pass: count first, then scatter
-    // Reuse a stack/scratch byte array via scratchArena (zero heap alloc!)
+    // 6 buckets: 1=PinkC0, 2=PinkMid(21..45m), 3=PinkFar(>45m), 4=TabbyC0, 5=TabbyMid, 6=TabbyFar
     u8* visFlags = m_scratchArena.alloc<u8>(m_slimes.count, false);
     if (visFlags) {
         for (u32 i = 0; i < m_slimes.count; ++i) {
@@ -737,45 +833,54 @@ void RanchScene::renderShadowPass(VkCommandBuffer cmd, u32 frameIndex, VkExtent2
                 visFlags[i] = 0u;
                 continue;
             }
+            const bool isC0   = (d2 < CSM0_SLIME_DIST_SQ);
             const bool isNear = (d2 < FACE_LOD_MAX_DIST_SQ);
             if (m_slimes.typeId[i] == 0u) {
-                if (isNear) { ++m_pinkNearCount; visFlags[i] = 1u; }
-                else        { ++pinkFarCount;    visFlags[i] = 2u; }
+                if (isC0)        { ++m_pinkC0Count; visFlags[i] = 1u; }
+                else if (isNear) { ++pinkMidCount;  visFlags[i] = 2u; }
+                else             { ++pinkFarCount;  visFlags[i] = 3u; }
             } else {
-                if (isNear) { ++m_tabbyNearCount; visFlags[i] = 3u; }
-                else        { ++tabbyFarCount;    visFlags[i] = 4u; }
+                if (isC0)        { ++m_tabbyC0Count; visFlags[i] = 4u; }
+                else if (isNear) { ++tabbyMidCount;  visFlags[i] = 5u; }
+                else             { ++tabbyFarCount;  visFlags[i] = 6u; }
             }
         }
-        m_pinkCount  = m_pinkNearCount + pinkFarCount;
-        m_tabbyCount = m_tabbyNearCount + tabbyFarCount;
+        m_pinkNearCount  = m_pinkC0Count + pinkMidCount;
+        m_pinkCount      = m_pinkNearCount + pinkFarCount;
+        m_tabbyNearCount = m_tabbyC0Count + tabbyMidCount;
+        m_tabbyCount     = m_tabbyNearCount + tabbyFarCount;
     }
 
     const u32 totalVis = m_pinkCount + m_tabbyCount;
-    m_packedInstances.resize(totalVis);
 
     if (visFlags && totalVis > 0) {
-        u32 pNearCur = 0;
+        auto* dst = static_cast<SlimeInstanceGpu*>(fg.slimeInstancesSsbo.mappedPtr);
+        u32 pC0Cur   = 0;
+        u32 pMidCur  = m_pinkC0Count;
         u32 pFarCur  = m_pinkNearCount;
-        u32 tNearCur = m_pinkCount;
+        u32 tC0Cur   = m_pinkCount;
+        u32 tMidCur  = m_pinkCount + m_tabbyC0Count;
         u32 tFarCur  = m_pinkCount + m_tabbyNearCount;
 
+        constexpr f32 invBaseR = 1.0f / 0.5f;
         for (u32 i = 0; i < m_slimes.count; ++i) {
             const u8 f = visFlags[i];
             if (f == 0u) continue;
-            const f32 scale = m_slimes.radius[i] / 0.4879f;
+            const f32 r = m_slimes.radius[i];
             const SlimeInstanceGpu inst{
-                {m_slimes.posX[i], m_slimes.posY[i], m_slimes.posZ[i], scale},
-                {m_slimes.yaw[i], m_slimes.squash[i], static_cast<f32>(m_slimes.typeId[i]), static_cast<f32>(m_slimes.exprId[i])},
+                {m_slimes.renderPosX[i], m_slimes.renderPosY[i] + r, m_slimes.renderPosZ[i], r * invBaseR},
+                {m_slimes.renderQuatX[i], m_slimes.renderQuatY[i], m_slimes.renderQuatZ[i], m_slimes.renderQuatW[i]},
+                {m_slimes.rubOffX[i], m_slimes.rubOffY[i], m_slimes.rubOffZ[i], m_slimes.idlePhase[i]},
             };
             switch (f) {
-                case 1u: m_packedInstances[pNearCur++] = inst; break;
-                case 2u: m_packedInstances[pFarCur++]  = inst; break;
-                case 3u: m_packedInstances[tNearCur++] = inst; break;
-                default: m_packedInstances[tFarCur++]  = inst; break;
+                case 1u: dst[pC0Cur++]  = inst; break;
+                case 2u: dst[pMidCur++] = inst; break;
+                case 3u: dst[pFarCur++] = inst; break;
+                case 4u: dst[tC0Cur++]  = inst; break;
+                case 5u: dst[tMidCur++] = inst; break;
+                default: dst[tFarCur++] = inst; break;
             }
         }
-        std::memcpy(fg.slimeInstancesSsbo.mappedPtr, m_packedInstances.data(),
-                    sizeof(SlimeInstanceGpu) * totalVis);
     }
 
     // 4. Transition CSM shadow image -> DEPTH_ATTACHMENT_OPTIMAL
@@ -792,7 +897,7 @@ void RanchScene::renderShadowPass(VkCommandBuffer cmd, u32 frameIndex, VkExtent2
     toDepth.image                           = m_shadowImage;
     toDepth.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_DEPTH_BIT;
     toDepth.subresourceRange.levelCount     = 1;
-    toDepth.subresourceRange.layerCount     = SHADOW_CASCADES;
+    toDepth.subresourceRange.layerCount     = activeCascades;
 
     VkDependencyInfo dep{};
     dep.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -804,8 +909,8 @@ void RanchScene::renderShadowPass(VkCommandBuffer cmd, u32 frameIndex, VkExtent2
     VkViewport shadowVp{0.0f, 0.0f, static_cast<f32>(SHADOW_MAP_SIZE), static_cast<f32>(SHADOW_MAP_SIZE), 0.0f, 1.0f};
     VkRect2D   shadowScissor{{0, 0}, {SHADOW_MAP_SIZE, SHADOW_MAP_SIZE}};
 
-    // 5. Render 3 CSM depth cascades
-    for (u32 c = 0; c < SHADOW_CASCADES; ++c) {
+    // 5. Render active CSM depth cascades (C0+C1 every frame, C2 every 4 frames)
+    for (u32 c = 0; c < activeCascades; ++c) {
         VkRenderingAttachmentInfo depthAtt{};
         depthAtt.sType                   = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         depthAtt.imageView               = m_shadowLayerViews[c];
@@ -835,12 +940,38 @@ void RanchScene::renderShadowPass(VkCommandBuffer cmd, u32 frameIndex, VkExtent2
                            0, sizeof(pc), &pc);
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_shadowRanchPipeline);
-        m_ranchWorld.drawIndirect(cmd);
+        m_ranchWorld.drawIndirect(cmd, frameIndex, RanchWorld::PASS_CSM0 + c);
 
-        // Cast real-time bouncing slime shadows in cascades 0 & 1 (0..55m)
-        if (c < 2u && totalVis > 0u) {
+        // Cast real-time bouncing slime shadows in cascades 0 (0..21m) & 1 (0..45m)
+        if (c == 0u && (m_pinkC0Count + m_tabbyC0Count) > 0u) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_shadowSlimePipeline);
-            drawMeshInstanced(cmd, m_slimeBodyMesh, totalVis);
+            if (m_pinkC0Count > 0u) {
+                DrawPushConstants spc{0, 0, c, 0};
+                vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
+                drawMeshInstanced(cmd, m_slimeBodyMesh, m_pinkC0Count);
+            }
+            if (m_tabbyC0Count > 0u) {
+                DrawPushConstants spc{m_pinkCount, 0, c, 0};
+                vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
+                drawMeshInstanced(cmd, m_slimeBodyMesh, m_tabbyC0Count);
+            }
+        } else if (c == 1u) {
+            // Cascade 1 covers 18..55m: only draw mid-range slimes (skipping C0 slimes already covered by Cascade 0!)
+            const u32 pMid = m_pinkNearCount - m_pinkC0Count;
+            const u32 tMid = m_tabbyNearCount - m_tabbyC0Count;
+            if ((pMid + tMid) > 0u) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_shadowSlimePipeline);
+                if (pMid > 0u) {
+                    DrawPushConstants spc{m_pinkC0Count, 0, c, 0};
+                    vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
+                    drawMeshInstanced(cmd, m_slimeBodyMesh, pMid);
+                }
+                if (tMid > 0u) {
+                    DrawPushConstants spc{m_pinkCount + m_tabbyC0Count, 0, c, 0};
+                    vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
+                    drawMeshInstanced(cmd, m_slimeBodyMesh, tMid);
+                }
+            }
         }
 
         vkCmdEndRendering(cmd);
@@ -860,10 +991,11 @@ void RanchScene::renderShadowPass(VkCommandBuffer cmd, u32 frameIndex, VkExtent2
     toRead.image                           = m_shadowImage;
     toRead.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_DEPTH_BIT;
     toRead.subresourceRange.levelCount     = 1;
-    toRead.subresourceRange.layerCount     = SHADOW_CASCADES;
+    toRead.subresourceRange.layerCount     = activeCascades;
 
     dep.pImageMemoryBarriers = &toRead;
     vkCmdPipelineBarrier2(cmd, &dep);
+    vk.writeGpuTimestamp(cmd, frameIndex, 1);
 
     // 7. Render main scene into HDR RGBA16F + MSAA 4x offscreen target
     m_postProcess.beginHdrMsaaPass(cmd);
@@ -878,15 +1010,7 @@ void RanchScene::renderShadowPass(VkCommandBuffer cmd, u32 frameIndex, VkExtent2
                            0, sizeof(pc), &pc);
     };
 
-    // Pass A: Far, Far Range Turquoise SkyboxDyno
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_skyPipeline);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
-
-    // Pass B: Entire Real Ranch in ONE Multi-Draw Indirect call
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ranchWorldPipeline);
-    m_ranchWorld.drawIndirect(cmd);
-
-    // Pass C: Frustum-culled Slimes with Face LOD (eyes/mouth only within 45m)
+    // Pass A: Opaque Slime Bodies FIRST (closest foreground -> Early-Z rejects heavy Ranch terrain underneath!)
     if (totalVis > 0u) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_slimeBodyInstPipeline);
         if (m_pinkCount > 0) {
@@ -898,7 +1022,18 @@ void RanchScene::renderShadowPass(VkCommandBuffer cmd, u32 frameIndex, VkExtent2
             drawMeshInstanced(cmd, m_tabbyEarsMesh, m_tabbyCount);
             drawMeshInstanced(cmd, m_slimeBodyMesh, m_tabbyCount);
         }
+    }
 
+    // Pass B: Frustum-culled Real Ranch in ONE Multi-Draw Indirect call
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ranchWorldPipeline);
+    m_ranchWorld.drawIndirect(cmd, frameIndex, RanchWorld::PASS_MAIN);
+
+    // Pass C: SkyboxDyno AFTER opaques (depthTest=true at z=1.0 -> Early-Z skips ~70% of pixels!)
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_skyPipeline);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+
+    // Pass D: PremultipliedAlpha Slime Faces (Face LOD: only within 45m)
+    if (m_pinkNearCount > 0 || m_tabbyNearCount > 0) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_slimeMouthInstPipeline);
         if (m_pinkNearCount > 0) {
             push(0, FACE_MAT_PINK_MOUTH);
@@ -920,8 +1055,12 @@ void RanchScene::renderShadowPass(VkCommandBuffer cmd, u32 frameIndex, VkExtent2
         }
     }
 
+    // Pass E: Procedural GPU Ambient Particles (320 sunlit pollen motes / night fireflies, additive)
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ambientParticlesPipe);
+    vkCmdDraw(cmd, 320u * 6u, 1u, 0u, 0u);
+
     // 8. Hardware MSAA 4x resolve + Half-Res GTAO + Bilateral Blur + 4-Level Dual-Kawase Bloom
-    m_postProcess.endHdrMsaaAndRunPost(cmd, fovYRad, 0.1f, 350.0f);
+    m_postProcess.endHdrMsaaAndRunPost(cmd, fovYRad, 0.1f, 350.0f, &vk, frameIndex);
 }
 
 void RanchScene::render(VkCommandBuffer cmd, u32 /*frameIndex*/, VkExtent2D /*extent*/) {
@@ -940,6 +1079,7 @@ void RanchScene::shutdown(VulkanContext& vk) {
             p = VK_NULL_HANDLE;
         }
     };
+    destroyPipe(m_ambientParticlesPipe);
     destroyPipe(m_slimeEyesInstPipeline);
     destroyPipe(m_slimeMouthInstPipeline);
     destroyPipe(m_slimeBodyInstPipeline);

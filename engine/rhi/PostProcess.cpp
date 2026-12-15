@@ -366,29 +366,58 @@ bool PostProcess::ensureSize(VulkanContext& vk, VkExtent2D extent) {
 }
 
 void PostProcess::beginHdrMsaaPass(VkCommandBuffer cmd) {
-    transitionImg(cmd, m_msaaColor.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_NONE,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    // Batch all 4 offscreen target transitions into a single vkCmdPipelineBarrier2
+    std::array<VkImageMemoryBarrier2, 4> barriers{};
+    auto fill = [](VkImageMemoryBarrier2& b, VkImage img, VkImageAspectFlags asp,
+                   VkImageLayout oldL, VkImageLayout newL,
+                   VkPipelineStageFlags2 srcS, VkAccessFlags2 srcA,
+                   VkPipelineStageFlags2 dstS, VkAccessFlags2 dstA) {
+        b.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        b.srcStageMask                    = srcS;
+        b.srcAccessMask                   = srcA;
+        b.dstStageMask                    = dstS;
+        b.dstAccessMask                   = dstA;
+        b.oldLayout                       = oldL;
+        b.newLayout                       = newL;
+        b.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+        b.image                           = img;
+        b.subresourceRange.aspectMask     = asp;
+        b.subresourceRange.baseMipLevel   = 0;
+        b.subresourceRange.levelCount     = 1;
+        b.subresourceRange.baseArrayLayer = 0;
+        b.subresourceRange.layerCount     = 1;
+    };
 
-    transitionImg(cmd, m_hdrResolve.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    fill(barriers[0], m_msaaColor.image, VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_NONE,
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
-    transitionImg(cmd, m_msaaDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_NONE,
-                  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+    fill(barriers[1], m_hdrResolve.image, VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
-    transitionImg(cmd, m_depthResolve.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    fill(barriers[2], m_msaaDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_NONE,
+         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+
+    fill(barriers[3], m_depthResolve.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+
+    VkDependencyInfo dep{};
+    dep.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.imageMemoryBarrierCount = static_cast<u32>(barriers.size());
+    dep.pImageMemoryBarriers    = barriers.data();
+    vkCmdPipelineBarrier2(cmd, &dep);
 
     VkRenderingAttachmentInfo colorAtt{};
     colorAtt.sType              = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -426,23 +455,59 @@ void PostProcess::beginHdrMsaaPass(VkCommandBuffer cmd) {
 }
 
 void PostProcess::endHdrMsaaAndRunPost(
-    VkCommandBuffer cmd,
-    f32             fovYRad,
-    f32             zNear,
-    f32             zFar
+    VkCommandBuffer      cmd,
+    f32                  fovYRad,
+    f32                  zNear,
+    f32                  zFar,
+    const VulkanContext* vk,
+    u32                  frameIndex
 ) {
     vkCmdEndRendering(cmd);
+    if (vk) vk->writeGpuTimestamp(cmd, frameIndex, 2);
 
-    // Transition resolved HDR Color & Depth -> SHADER_READ_ONLY_OPTIMAL
-    transitionImg(cmd, m_hdrResolve.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-
-    transitionImg(cmd, m_depthResolve.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-                  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    // Batch resolved HDR Color, resolved Depth, AO Raw, and Bloom Mip 0 transitions into 1 barrier
+    std::array<VkImageMemoryBarrier2, 4> postInitBarriers{};
+    auto fillB = [](VkImageMemoryBarrier2& b, VkImage img, VkImageAspectFlags asp,
+                    VkImageLayout oldL, VkImageLayout newL,
+                    VkPipelineStageFlags2 srcS, VkAccessFlags2 srcA,
+                    VkPipelineStageFlags2 dstS, VkAccessFlags2 dstA) {
+        b.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        b.srcStageMask                    = srcS;
+        b.srcAccessMask                   = srcA;
+        b.dstStageMask                    = dstS;
+        b.dstAccessMask                   = dstA;
+        b.oldLayout                       = oldL;
+        b.newLayout                       = newL;
+        b.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+        b.image                           = img;
+        b.subresourceRange.aspectMask     = asp;
+        b.subresourceRange.baseMipLevel   = 0;
+        b.subresourceRange.levelCount     = 1;
+        b.subresourceRange.baseArrayLayer = 0;
+        b.subresourceRange.layerCount     = 1;
+    };
+    fillB(postInitBarriers[0], m_hdrResolve.image, VK_IMAGE_ASPECT_COLOR_BIT,
+          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    fillB(postInitBarriers[1], m_depthResolve.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+          VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    fillB(postInitBarriers[2], m_aoRaw.image, VK_IMAGE_ASPECT_COLOR_BIT,
+          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    fillB(postInitBarriers[3], m_bloom[0].image, VK_IMAGE_ASPECT_COLOR_BIT,
+          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    VkDependencyInfo postInitDep{};
+    postInitDep.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    postInitDep.imageMemoryBarrierCount = static_cast<u32>(postInitBarriers.size());
+    postInitDep.pImageMemoryBarriers    = postInitBarriers.data();
+    vkCmdPipelineBarrier2(cmd, &postInitDep);
 
     auto runFullPass = [&](
         const TargetImage&       dst,
@@ -478,11 +543,6 @@ void PostProcess::endHdrMsaaAndRunPost(
 
     // 1. Half-Res GTAO
     {
-        transitionImg(cmd, m_aoRaw.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-
         const f32 tanHalfFov = std::tan(fovYRad * 0.5f);
         const f32 aspect     = static_cast<f32>(m_extent.width) / static_cast<f32>(std::max(1u, m_extent.height));
         PostPushConstants pc{{
@@ -524,14 +584,10 @@ void PostProcess::endHdrMsaaAndRunPost(
                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     }
+    if (vk) vk->writeGpuTimestamp(cmd, frameIndex, 3);
 
     // 3. Bloom Prefilter (HDR Resolve -> Bloom Mip 0)
     {
-        transitionImg(cmd, m_bloom[0].image, VK_IMAGE_ASPECT_COLOR_BIT,
-                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-
         PostPushConstants pc{{
             1.0f / static_cast<f32>(m_extent.width),
             1.0f / static_cast<f32>(m_extent.height),
@@ -588,6 +644,7 @@ void PostProcess::endHdrMsaaAndRunPost(
                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     }
+    if (vk) vk->writeGpuTimestamp(cmd, frameIndex, 4);
 }
 
 void PostProcess::renderComposite(VkCommandBuffer cmd) {

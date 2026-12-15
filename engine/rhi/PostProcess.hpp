@@ -44,10 +44,12 @@ public:
 
     // 2. Ends MSAA pass, runs half-res GTAO + bilateral blur + Dual-Kawase Bloom pyramid.
     void endHdrMsaaAndRunPost(
-        VkCommandBuffer cmd,
-        f32             fovYRad,
-        f32             zNear,
-        f32             zFar
+        VkCommandBuffer      cmd,
+        f32                  fovYRad,
+        f32                  zNear,
+        f32                  zFar,
+        const VulkanContext* vk         = nullptr,
+        u32                  frameIndex = 0
     );
 
     // 3. Draws the final fullscreen composite (HDR * GTAO + Bloom -> Stylized Tone Map) inside the swapchain pass.

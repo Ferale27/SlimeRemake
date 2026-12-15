@@ -38,5 +38,17 @@ float4 PSMain(FSIn input) : SV_Target0 {
 
     col *= gPc.p0.z;
     col = stylizedRollOff(max(col, float3(0.0f, 0.0f, 0.0f)));
+
+    // Subtle Slime Rancher stylized color grading: gentle warm-highlight / cool-shadow split + vibrance
+    float luma = dot(col, float3(0.2126f, 0.7152f, 0.0722f));
+    float3 gradeTint = lerp(float3(0.97f, 0.96f, 1.03f), float3(1.03f, 1.00f, 0.96f), smoothstep(0.08f, 0.75f, luma));
+    col *= gradeTint;
+    col = lerp(float3(luma, luma, luma), col, 1.06f);
+
+    // Very subtle framing vignette (~5.5% at corners)
+    float2 vPos = input.uv * 2.0f - 1.0f;
+    float  vig  = 1.0f - dot(vPos, vPos) * 0.032f;
+    col = max(col * vig, float3(0.0f, 0.0f, 0.0f));
+
     return float4(col, 1.0f);
 }

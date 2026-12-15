@@ -91,6 +91,12 @@ bool createGraphicsPipeline(
                 {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(CookedVertex, pos)},
             };
             break;
+        case VertexInputKind::SlimeShadow:
+            attrs = {
+                {0, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(CookedVertex, pos)},
+                {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(CookedVertex, color)},
+            };
+            break;
         case VertexInputKind::RanchEnv:
             attrs = {
                 {0, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(CookedVertex, pos)},
@@ -111,10 +117,19 @@ bool createGraphicsPipeline(
             break;
         case VertexInputKind::SlimeBody:
             attrs = {
+                {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(CookedVertex, pos)},
+                {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(CookedVertex, normal)},
+                {3, 0, VK_FORMAT_R32G32_SFLOAT,    offsetof(CookedVertex, uv0)},
+                {4, 0, VK_FORMAT_R32G32_SFLOAT,    offsetof(CookedVertex, uv1)},
+            };
+            break;
+        case VertexInputKind::SlimeBodyInst:
+            attrs = {
                 {0, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(CookedVertex, pos)},
                 {1, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(CookedVertex, normal)},
                 {3, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(CookedVertex, uv0)},
                 {4, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(CookedVertex, uv1)},
+                {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(CookedVertex, color)},
             };
             break;
         case VertexInputKind::SlimeFace:
@@ -161,8 +176,10 @@ bool createGraphicsPipeline(
     rasterizer.depthBiasSlopeFactor    = desc.depthBiasSlope;
 
     VkPipelineMultisampleStateCreateInfo multisampling{};
-    multisampling.sType                = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisampling.rasterizationSamples = desc.samples;
+    multisampling.sType                 = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    multisampling.rasterizationSamples  = desc.samples;
+    multisampling.alphaToCoverageEnable = (desc.alphaToCoverage && desc.samples != VK_SAMPLE_COUNT_1_BIT)
+        ? VK_TRUE : VK_FALSE;
 
     VkPipelineDepthStencilStateCreateInfo depthStencil{};
     depthStencil.sType            = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;

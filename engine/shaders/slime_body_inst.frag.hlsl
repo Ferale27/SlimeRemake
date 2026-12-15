@@ -79,13 +79,17 @@ float4 PSMain(SlimeBodyVSOut input) : SV_Target0 {
     float3 rampColor   = lerp(lowerMix, upperMix, upperWeight);
 
     // 7. Gentle CSM shadow modulation (keeps luminous jelly feel even in shade) + base contact AO
-    float shadow = sampleCsmShadow(input.worldPos, N, viewDist);
+    float shadow = sampleCsmShadowFast(input.worldPos, N, viewDist);
     float litFactor = lerp(0.76f, 1.0f, shadow);
     float baseContactAo = lerp(0.84f, 1.0f, smoothstep(0.0f, 0.22f, uv_u.y));
 
     float3 brightTerm = rampColor * litFactor + gloss * (0.625f * lerp(0.45f, 1.0f, shadow));
     float3 litTerm    = rampColor * twoLight * litFactor;
-    float3 finalGamma = lerp(litTerm, brightTerm, 0.80f) * baseContactAo;
+    float3 localLight = evalRanchPointLights(input.worldPos, N);
+    float3 finalGamma = lerp(litTerm, brightTerm, 0.80f) * baseContactAo + rampColor * localLight * 0.32f;
+
+    float fogFactor = 0.0f;
+    finalGamma = applyAtmosphericFog(finalGamma, input.worldPos, -V, viewDist, fogFactor);
 
     return float4(srgbToLinear(finalGamma), 1.0f);
 }

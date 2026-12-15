@@ -71,6 +71,7 @@ foreach(SHADER_SRC ${SLIME_SHADER_SOURCES})
             -WX
             "$<$<CONFIG:Debug>:-Zi>"
             "$<$<CONFIG:Debug>:-Od>"
+            "$<$<NOT:$<CONFIG:Debug>>:-O3>"
             -Fo "${SHADER_OUT}"
             "${SHADER_SRC}"
         DEPENDS "${SHADER_SRC}" ${SLIME_SHADER_HEADERS}
@@ -173,6 +174,12 @@ if(MSVC)
         /Zc:__cplusplus
         /utf-8
         /arch:AVX2
+        $<$<CONFIG:Release>:/Oi>
+        $<$<CONFIG:Release>:/Ot>
+        $<$<CONFIG:Release>:/GL>
+    )
+    target_link_options(SlimeEngine PRIVATE
+        $<$<CONFIG:Release>:/LTCG>
     )
 else()
     target_compile_options(SlimeEngine PRIVATE

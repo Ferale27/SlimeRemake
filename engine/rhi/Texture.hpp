@@ -31,7 +31,8 @@ struct GpuTexture {
     VulkanContext&               vk,
     const std::filesystem::path& path,
     bool                         generateMipmaps,
-    GpuTexture&                  outTexture
+    GpuTexture&                  outTexture,
+    f32                          alphaCoverageCutoff = 0.0f
 );
 
 [[nodiscard]] bool createSolidTexture(

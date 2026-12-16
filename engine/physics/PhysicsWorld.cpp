@@ -7,6 +7,8 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
@@ -136,9 +138,8 @@ bool PhysicsWorld::init(const std::filesystem::path& scolPath, const glm::vec3& 
     JPH::Factory::sInstance = new JPH::Factory();
     JPH::RegisterTypes();
 
-    m_impl->tempAllocator = std::make_unique<JPH::TempAllocatorImpl>(16u * 1024u * 1024u);
-    const u32 workerThreads = std::max(1u, std::min(4u, std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() - 1 : 1u));
-    m_impl->jobSystem = std::make_unique<JPH::JobSystemThreadPool>(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, static_cast<int>(workerThreads));
+    m_impl->tempAllocator = std::make_unique<JPH::TempAllocatorImpl>(2u * 1024u * 1024u);
+    m_impl->jobSystem     = std::make_unique<JPH::JobSystemThreadPool>(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, 1);
 
     m_impl->physicsSystem = std::make_unique<JPH::PhysicsSystem>();
     m_impl->physicsSystem->Init(
@@ -182,6 +183,11 @@ bool PhysicsWorld::init(const std::filesystem::path& scolPath, const glm::vec3& 
     }
     if (hdr.boxCount > 0) {
         f.read(reinterpret_cast<char*>(rawBoxes.data()), static_cast<std::streamsize>(rawBoxes.size() * sizeof(ScolBox)));
+    }
+    if (!f.good()) {
+        log::error("PhysicsWorld: truncated .scol payload in '{}'", scolPath.string());
+        shutdown();
+        return false;
     }
 
     // Build Jolt MeshShape for all Ranch static terrain/structures
@@ -343,17 +349,58 @@ glm::vec3 PhysicsWorld::playerEyePosition() const {
     return playerFeetPosition() + glm::vec3(0.0f, PLAYER_EYE_HEIGHT, 0.0f);
 }
 
+bool PhysicsWorld::raycastStatic(
+    const glm::vec3& origin,
+    const glm::vec3& dir,
+    f32              maxDist,
+    glm::vec3&       outHitPoint,
+    glm::vec3&       outHitNormal
+) const {
+    if (!m_impl || !m_impl->initialized || !m_impl->physicsSystem || maxDist <= 1e-4f) {
+        return false;
+    }
+
+    const JPH::RRayCast ray(
+        JPH::RVec3(origin.x, origin.y, origin.z),
+        JPH::Vec3(dir.x * maxDist, dir.y * maxDist, dir.z * maxDist)
+    );
+    JPH::RayCastResult hit;
+
+    const auto bpFilter  = m_impl->physicsSystem->GetDefaultBroadPhaseLayerFilter(Layers::MOVING);
+    const auto objFilter = m_impl->physicsSystem->GetDefaultLayerFilter(Layers::MOVING);
+
+    if (!m_impl->physicsSystem->GetNarrowPhaseQuery().CastRay(ray, hit, bpFilter, objFilter)) {
+        return false;
+    }
+
+    const JPH::RVec3 hitPos = ray.GetPointOnRay(hit.mFraction);
+    outHitPoint = {
+        static_cast<f32>(hitPos.GetX()),
+        static_cast<f32>(hitPos.GetY()),
+        static_cast<f32>(hitPos.GetZ()),
+    };
+
+    outHitNormal = {-dir.x, -dir.y, -dir.z};
+    JPH::BodyLockRead lock(m_impl->physicsSystem->GetBodyLockInterface(), hit.mBodyID);
+    if (lock.Succeeded()) {
+        const JPH::Vec3 n = lock.GetBody().GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, hitPos);
+        outHitNormal = {n.GetX(), n.GetY(), n.GetZ()};
+    }
+    return true;
+}
+
 void PhysicsWorld::shutdown() {
-    if (m_impl && m_impl->initialized) {
-        m_impl->character = nullptr;
-        m_impl->physicsSystem.reset();
-        m_impl->jobSystem.reset();
-        m_impl->tempAllocator.reset();
+    if (!m_impl) return;
+    m_impl->character = nullptr;
+    m_impl->physicsSystem.reset();
+    m_impl->jobSystem.reset();
+    m_impl->tempAllocator.reset();
+    if (JPH::Factory::sInstance != nullptr) {
         JPH::UnregisterTypes();
         delete JPH::Factory::sInstance;
         JPH::Factory::sInstance = nullptr;
-        m_impl->initialized = false;
     }
+    m_impl->initialized = false;
 }
 
 } // namespace slime

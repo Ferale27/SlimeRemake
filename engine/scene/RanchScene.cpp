@@ -24,9 +24,10 @@ constexpr u32 FACE_MAT_PINK_MOUTH  = 1;
 constexpr u32 FACE_MAT_TABBY_EYES  = 2;
 constexpr u32 FACE_MAT_TABBY_MOUTH = 3;
 
-constexpr f32 FACE_LOD_MAX_DIST_SQ = 32.0f * 32.0f;
-constexpr f32 CSM0_SLIME_DIST_SQ   = 21.0f * 21.0f;
-constexpr f32 SHADOW_NEAR_KEEP_SQ  = 16.0f * 16.0f;
+constexpr f32 CSM1_SLIME_MIN_DIST_SQ = 15.0f * 15.0f; // Overlaps C0 blend zone (15.3..18.0m) -> zero shadow seam!
+constexpr f32 CSM0_SLIME_DIST_SQ     = 18.5f * 18.5f; // Covers Cascade 0 (0..18.0m + slime radius)
+constexpr f32 FACE_LOD_MAX_DIST_SQ   = 32.0f * 32.0f; // 32m face & C1 slime shadow LOD
+constexpr f32 SHADOW_NEAR_KEEP_SQ    = 16.0f * 16.0f; // Behind-camera slimes kept for C0 shadows ONLY (not Main pass!)
 
 struct FrustumPlanes {
     std::array<glm::vec4, 6> p{};
@@ -123,12 +124,16 @@ glm::mat4 computeCascadeLightViewProj(
     return lightOrtho * lightView;
 }
 
-void drawMeshInstanced(VkCommandBuffer cmd, const GpuMesh& mesh, u32 instanceCount) {
-    if (instanceCount == 0) return;
+void bindMeshBuffers(VkCommandBuffer cmd, const GpuMesh& mesh) {
     const VkBuffer     vb     = mesh.vertexBuffer.buffer;
     const VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &offset);
     vkCmdBindIndexBuffer(cmd, mesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+}
+
+void drawMeshInstanced(VkCommandBuffer cmd, const GpuMesh& mesh, u32 instanceCount) {
+    if (instanceCount == 0) return;
+    bindMeshBuffers(cmd, mesh);
     vkCmdDrawIndexed(cmd, mesh.indexCount, instanceCount, 0, 0, 0);
 }
 
@@ -146,8 +151,11 @@ bool RanchScene::init(
     const std::filesystem::path& phase1Root,
     const std::filesystem::path& ranchRoot,
     const std::filesystem::path& shadersDir,
-    u32                          initialSlimeCount
+    u32                          initialSlimeCount,
+    bool                         startMouseLook
 ) {
+    m_mouseLookActive = startMouseLook;
+
     // 1. Preallocate 64-byte aligned Arenas (16 MB perm + 4 MB scratch per frame -> zero heap allocs in loop!)
     if (!m_permArena.init(16u * 1024u * 1024u) || !m_scratchArena.init(4u * 1024u * 1024u)) {
         log::error("RanchScene: ArenaAllocator init failed");
@@ -224,17 +232,20 @@ void RanchScene::spawnSlimeBatch(u32 targetTotalCount) {
 
     while (m_slimes.count < clamped) {
         const f32 angle = rand01(rng) * 6.2831853f;
-        const f32 dist  = 2.6f + std::sqrt(rand01(rng)) * 19.5f;
+        const f32 dist  = 2.6f + std::sqrt(rand01(rng)) * 17.5f;
         const f32 x     = std::cos(angle) * dist;
         const f32 z     = std::sin(angle) * dist;
         f32 gy = 0.0f;
         glm::vec3 gn{0.0f, 1.0f, 0.0f};
         m_heightGrid.sample(x, z, gy, gn);
+        if (gy > 0.85f) {
+            continue;
+        }
 
-        const f32 y    = gy + 0.35f + rand01(rng) * 2.8f;
-        const f32 vx   = (rand01(rng) - 0.5f) * 3.0f;
-        const f32 vz   = (rand01(rng) - 0.5f) * 3.0f;
-        const f32 r    = 0.45f + (rand01(rng) - 0.5f) * 0.08f;
+        const f32 y    = gy + 0.15f + rand01(rng) * 1.1f;
+        const f32 vx   = (rand01(rng) - 0.5f) * 2.2f;
+        const f32 vz   = (rand01(rng) - 0.5f) * 2.2f;
+        const f32 r    = 0.48f + (rand01(rng) - 0.5f) * 0.04f;
         const u8  type = (m_slimes.count % 3u == 0u) ? 1u : 0u; // ~67% Pink, ~33% Tabby
         m_slimes.spawn(x, y, z, vx, 0.0f, vz, r, type);
     }
@@ -542,22 +553,61 @@ bool RanchScene::createPipelines(VulkanContext& vk, const std::filesystem::path&
         if (!createGraphicsPipeline(device, d, m_skyPipeline)) return false;
     }
 
+    // Ranch World Opaque (zero discard, alphaToCoverage=false -> full hardware Early-Z + Hi-Z!)
     {
         GraphicsPipelineDesc d{};
-        d.vertSpvPath  = shadersDir / "ranch_world.vert.hlsl.spv";
-        d.fragSpvPath  = shadersDir / "ranch_world.frag.hlsl.spv";
-        d.layout       = m_pipelineLayout;
-        d.colorFormat  = colorFmt;
-        d.depthFormat  = depthFmt;
-        d.blendMode    = BlendMode::Opaque;
-        d.vertexInput  = VertexInputKind::RanchWorld;
-        d.depthTest    = true;
-        d.depthWrite   = true;
-        d.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
+        d.vertSpvPath     = shadersDir / "ranch_world.vert.hlsl.spv";
+        d.fragSpvPath     = shadersDir / "ranch_world.frag.hlsl.spv";
+        d.layout          = m_pipelineLayout;
+        d.colorFormat     = colorFmt;
+        d.depthFormat     = depthFmt;
+        d.blendMode       = BlendMode::Opaque;
+        d.vertexInput     = VertexInputKind::RanchWorld;
+        d.depthTest       = true;
+        d.depthWrite      = true;
+        d.depthCompare    = VK_COMPARE_OP_LESS_OR_EQUAL;
         d.cullMode        = VK_CULL_MODE_BACK_BIT;
         d.samples         = msaa;
+        d.alphaToCoverage = false;
+        if (!createGraphicsPipeline(device, d, m_ranchWorldOpaquePipeline)) return false;
+    }
+
+    // Ranch World Alpha-Cutout (GrassUV double-sided + clip() before CSM shadow + MSAA A2C)
+    {
+        GraphicsPipelineDesc d{};
+        d.vertSpvPath     = shadersDir / "ranch_world.vert.hlsl.spv";
+        d.fragSpvPath     = shadersDir / "ranch_world_cutout.frag.hlsl.spv";
+        d.layout          = m_pipelineLayout;
+        d.colorFormat     = colorFmt;
+        d.depthFormat     = depthFmt;
+        d.blendMode       = BlendMode::Opaque;
+        d.vertexInput     = VertexInputKind::RanchWorld;
+        d.depthTest       = true;
+        d.depthWrite      = true;
+        d.depthCompare    = VK_COMPARE_OP_LESS_OR_EQUAL;
+        d.cullMode        = VK_CULL_MODE_NONE;
+        d.samples         = msaa;
         d.alphaToCoverage = true;
-        if (!createGraphicsPipeline(device, d, m_ranchWorldPipeline)) return false;
+        if (!createGraphicsPipeline(device, d, m_ranchWorldCutoutPipeline)) return false;
+    }
+
+    // Ranch World Translucent Glass (glassScreens, Vac Glass, Lab_Fab_Glass — AlphaBlend, depthWrite=false)
+    {
+        GraphicsPipelineDesc d{};
+        d.vertSpvPath     = shadersDir / "ranch_world.vert.hlsl.spv";
+        d.fragSpvPath     = shadersDir / "ranch_world.frag.hlsl.spv";
+        d.layout          = m_pipelineLayout;
+        d.colorFormat     = colorFmt;
+        d.depthFormat     = depthFmt;
+        d.blendMode       = BlendMode::AlphaBlend;
+        d.vertexInput     = VertexInputKind::RanchWorld;
+        d.depthTest       = true;
+        d.depthWrite      = false;
+        d.depthCompare    = VK_COMPARE_OP_LESS_OR_EQUAL;
+        d.cullMode        = VK_CULL_MODE_NONE;
+        d.samples         = msaa;
+        d.alphaToCoverage = false;
+        if (!createGraphicsPipeline(device, d, m_ranchWorldGlassPipeline)) return false;
     }
 
     {
@@ -662,7 +712,7 @@ void RanchScene::update(Window& window, const FrameInput& input, f32 dt) {
 
     // 2. Step all slimes in O(N) using AVX2 SIMD + Arena Spatial Hashing
     const auto t0 = std::chrono::steady_clock::now();
-    m_solver.step(m_slimes, m_scratchArena, m_heightGrid, m_player, dt, glm::vec3(0.0f));
+    m_solver.step(m_slimes, m_scratchArena, m_heightGrid, m_player, dt, glm::vec3(0.0f), &m_physics);
     const auto t1 = std::chrono::steady_clock::now();
     m_lastSolverMs = std::chrono::duration<f32, std::milli>(t1 - t0).count();
 
@@ -788,13 +838,14 @@ void RanchScene::renderShadowPass(const VulkanContext& vk, VkCommandBuffer cmd, 
     ShadowUniformsGpu shadowUbo{};
     const glm::vec3 sunDir = glm::normalize(glm::vec3(sceneUbo.sunDirIntensity));
     constexpr f32 splits[4] = {0.1f, 18.0f, 55.0f, 150.0f};
+    constexpr f32 csmMinRadii[SHADOW_CASCADES] = {0.0f, 0.35f, 1.20f};
     for (u32 c = 0; c < activeCascades; ++c) {
         shadowUbo.lightViewProj[c] = computeCascadeLightViewProj(
             view, fovYRad, aspect, splits[c], splits[c + 1], sunDir, SHADOW_MAP_SIZE
         );
         FrustumPlanes csmFrustum{};
         csmFrustum.extract(shadowUbo.lightViewProj[c]);
-        m_ranchWorld.cullAndUpload(frameIndex, RanchWorld::PASS_CSM0 + c, csmFrustum.p);
+        (void)m_ranchWorld.cullShadowCascade(frameIndex, c, csmFrustum.p.data(), csmMinRadii[c]);
     }
     if (updateC2) {
         m_cachedCsm2VP = shadowUbo.lightViewProj[2];
@@ -804,100 +855,110 @@ void RanchScene::renderShadowPass(const VulkanContext& vk, VkCommandBuffer cmd, 
     shadowUbo.cascadeSplits = {splits[1], splits[2], splits[3], static_cast<f32>(SHADOW_MAP_SIZE)};
     std::memcpy(fg.shadowUbo.mappedPtr, &shadowUbo, sizeof(shadowUbo));
 
-    // 3. Frustum Culling for RanchWorld (Main) + Slimes (C0 | Near | Far) with direct SSBO write
+    // 3. Frustum Culling for RanchWorld (Main) + Slimes (renderPos, overlapping C0/C1, behind-camera shadow-only bucket)
     FrustumPlanes frustum{};
     frustum.extract(viewProj);
-    m_ranchWorld.cullAndUpload(frameIndex, RanchWorld::PASS_MAIN, frustum.p);
+    m_ranchWorld.cullMainCamera(frameIndex, frustum.p.data());
 
-    m_pinkC0Count    = 0;
-    m_pinkNearCount  = 0;
-    m_pinkCount      = 0;
-    m_tabbyC0Count   = 0;
-    m_tabbyNearCount = 0;
-    m_tabbyCount     = 0;
+    m_pinkC0OnlyCount   = 0;
+    m_pinkC0Count       = 0;
+    m_pinkNearCount     = 0;
+    m_pinkCount         = 0;
+    m_tabbyC0OnlyCount  = 0;
+    m_tabbyC0Count      = 0;
+    m_tabbyNearCount    = 0;
+    m_tabbyCount        = 0;
+    m_shadowOnlyC0Count = 0;
 
-    u32 pinkMidCount  = 0;
-    u32 pinkFarCount  = 0;
-    u32 tabbyMidCount = 0;
-    u32 tabbyFarCount = 0;
+    // 9 compact u16 index buckets in scratchArena -> 1 strictly linear Write-Combining upload stream to SSBO
+    const u32 slimeN = m_slimes.count;
+    m_scratchArena.reset();
+    u16* bPinkC0Only   = m_scratchArena.alloc<u16>(slimeN, false);
+    u16* bPinkOverlap  = m_scratchArena.alloc<u16>(slimeN, false);
+    u16* bPinkMid      = m_scratchArena.alloc<u16>(slimeN, false);
+    u16* bPinkFar      = m_scratchArena.alloc<u16>(slimeN, false);
+    u16* bTabbyC0Only  = m_scratchArena.alloc<u16>(slimeN, false);
+    u16* bTabbyOverlap = m_scratchArena.alloc<u16>(slimeN, false);
+    u16* bTabbyMid     = m_scratchArena.alloc<u16>(slimeN, false);
+    u16* bTabbyFar     = m_scratchArena.alloc<u16>(slimeN, false);
+    u16* bShadowOnlyC0 = m_scratchArena.alloc<u16>(slimeN, false);
 
-    // 6 buckets: 1=PinkC0, 2=PinkMid(21..45m), 3=PinkFar(>45m), 4=TabbyC0, 5=TabbyMid, 6=TabbyFar
-    u8* visFlags = m_scratchArena.alloc<u8>(m_slimes.count, false);
-    if (visFlags) {
-        for (u32 i = 0; i < m_slimes.count; ++i) {
-            const glm::vec3 pos{m_slimes.posX[i], m_slimes.posY[i] + m_slimes.radius[i], m_slimes.posZ[i]};
+    u32 nPinkOverlap  = 0, nPinkMid  = 0, nPinkFar  = 0;
+    u32 nTabbyOverlap = 0, nTabbyMid = 0, nTabbyFar = 0;
+
+    if (bShadowOnlyC0 && slimeN > 0) {
+        for (u32 i = 0; i < slimeN; ++i) {
+            const f32 r = m_slimes.radius[i];
+            const glm::vec3 pos{m_slimes.renderPosX[i], m_slimes.renderPosY[i] + r, m_slimes.renderPosZ[i]};
             const glm::vec3 d   = pos - eyePos;
             const f32       d2  = glm::dot(d, d);
-            const bool      vis = (d2 < SHADOW_NEAR_KEEP_SQ) || frustum.intersectsSphere(pos, m_slimes.radius[i] * 1.6f);
+            const bool      vis = frustum.intersectsSphere(pos, r * 1.6f);
             if (!vis) {
-                visFlags[i] = 0u;
+                // Keep nearby behind-camera slimes ONLY for Cascade 0 shadows (never drawn in Main/Faces!)
+                if (d2 < SHADOW_NEAR_KEEP_SQ) {
+                    bShadowOnlyC0[m_shadowOnlyC0Count++] = static_cast<u16>(i);
+                }
                 continue;
             }
-            const bool isC0   = (d2 < CSM0_SLIME_DIST_SQ);
-            const bool isNear = (d2 < FACE_LOD_MAX_DIST_SQ);
+            const u16 idx16 = static_cast<u16>(i);
             if (m_slimes.typeId[i] == 0u) {
-                if (isC0)        { ++m_pinkC0Count; visFlags[i] = 1u; }
-                else if (isNear) { ++pinkMidCount;  visFlags[i] = 2u; }
-                else             { ++pinkFarCount;  visFlags[i] = 3u; }
+                if (d2 < CSM1_SLIME_MIN_DIST_SQ)     bPinkC0Only[m_pinkC0OnlyCount++] = idx16;
+                else if (d2 < CSM0_SLIME_DIST_SQ)    bPinkOverlap[nPinkOverlap++]     = idx16;
+                else if (d2 < FACE_LOD_MAX_DIST_SQ)  bPinkMid[nPinkMid++]             = idx16;
+                else                                 bPinkFar[nPinkFar++]             = idx16;
             } else {
-                if (isC0)        { ++m_tabbyC0Count; visFlags[i] = 4u; }
-                else if (isNear) { ++tabbyMidCount;  visFlags[i] = 5u; }
-                else             { ++tabbyFarCount;  visFlags[i] = 6u; }
+                if (d2 < CSM1_SLIME_MIN_DIST_SQ)     bTabbyC0Only[m_tabbyC0OnlyCount++] = idx16;
+                else if (d2 < CSM0_SLIME_DIST_SQ)    bTabbyOverlap[nTabbyOverlap++]     = idx16;
+                else if (d2 < FACE_LOD_MAX_DIST_SQ)  bTabbyMid[nTabbyMid++]             = idx16;
+                else                                 bTabbyFar[nTabbyFar++]             = idx16;
             }
         }
-        m_pinkNearCount  = m_pinkC0Count + pinkMidCount;
-        m_pinkCount      = m_pinkNearCount + pinkFarCount;
-        m_tabbyNearCount = m_tabbyC0Count + tabbyMidCount;
-        m_tabbyCount     = m_tabbyNearCount + tabbyFarCount;
+
+        m_pinkC0Count    = m_pinkC0OnlyCount + nPinkOverlap;
+        m_pinkNearCount  = m_pinkC0Count + nPinkMid;
+        m_pinkCount      = m_pinkNearCount + nPinkFar;
+        m_tabbyC0Count   = m_tabbyC0OnlyCount + nTabbyOverlap;
+        m_tabbyNearCount = m_tabbyC0Count + nTabbyMid;
+        m_tabbyCount     = m_tabbyNearCount + nTabbyFar;
+
+        auto* dst = static_cast<SlimeInstanceGpu*>(fg.slimeInstancesSsbo.mappedPtr);
+        u32 writeCursor = 0;
+        constexpr f32 invBaseR = 1.0f / 0.5f;
+        auto writeBucket = [&](const u16* indices, u32 count) {
+            for (u32 k = 0; k < count; ++k) {
+                const u32 i = indices[k];
+                const f32 r = m_slimes.radius[i];
+                dst[writeCursor++] = {
+                    {m_slimes.renderPosX[i], m_slimes.renderPosY[i] + r, m_slimes.renderPosZ[i], r * invBaseR * m_slimes.scaleAnim[i]},
+                    {m_slimes.renderQuatX[i], m_slimes.renderQuatY[i], m_slimes.renderQuatZ[i], m_slimes.renderQuatW[i]},
+                    {m_slimes.rubOffX[i], m_slimes.rubOffY[i], m_slimes.rubOffZ[i], m_slimes.idlePhase[i]},
+                };
+            }
+        };
+
+        writeBucket(bPinkC0Only,   m_pinkC0OnlyCount);
+        writeBucket(bPinkOverlap,  nPinkOverlap);
+        writeBucket(bPinkMid,      nPinkMid);
+        writeBucket(bPinkFar,      nPinkFar);
+        writeBucket(bTabbyC0Only,  m_tabbyC0OnlyCount);
+        writeBucket(bTabbyOverlap, nTabbyOverlap);
+        writeBucket(bTabbyMid,     nTabbyMid);
+        writeBucket(bTabbyFar,     nTabbyFar);
+        writeBucket(bShadowOnlyC0, m_shadowOnlyC0Count);
     }
 
     const u32 totalVis = m_pinkCount + m_tabbyCount;
 
-    if (visFlags && totalVis > 0) {
-        auto* dst = static_cast<SlimeInstanceGpu*>(fg.slimeInstancesSsbo.mappedPtr);
-        u32 pC0Cur   = 0;
-        u32 pMidCur  = m_pinkC0Count;
-        u32 pFarCur  = m_pinkNearCount;
-        u32 tC0Cur   = m_pinkCount;
-        u32 tMidCur  = m_pinkCount + m_tabbyC0Count;
-        u32 tFarCur  = m_pinkCount + m_tabbyNearCount;
-
-        constexpr f32 invBaseR = 1.0f / 0.5f;
-        for (u32 i = 0; i < m_slimes.count; ++i) {
-            const u8 f = visFlags[i];
-            if (f == 0u) continue;
-            const f32 r = m_slimes.radius[i];
-            const SlimeInstanceGpu inst{
-                {m_slimes.renderPosX[i], m_slimes.renderPosY[i] + r, m_slimes.renderPosZ[i], r * invBaseR},
-                {m_slimes.renderQuatX[i], m_slimes.renderQuatY[i], m_slimes.renderQuatZ[i], m_slimes.renderQuatW[i]},
-                {m_slimes.rubOffX[i], m_slimes.rubOffY[i], m_slimes.rubOffZ[i], m_slimes.idlePhase[i]},
-            };
-            switch (f) {
-                case 1u: dst[pC0Cur++]  = inst; break;
-                case 2u: dst[pMidCur++] = inst; break;
-                case 3u: dst[pFarCur++] = inst; break;
-                case 4u: dst[tC0Cur++]  = inst; break;
-                case 5u: dst[tMidCur++] = inst; break;
-                default: dst[tFarCur++] = inst; break;
-            }
-        }
-    }
-
     // 4. Transition CSM shadow image -> DEPTH_ATTACHMENT_OPTIMAL
-    VkImageMemoryBarrier2 toDepth{};
-    toDepth.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    toDepth.srcStageMask                    = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-    toDepth.srcAccessMask                   = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    toDepth.dstStageMask                    = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-    toDepth.dstAccessMask                   = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-    toDepth.oldLayout                       = VK_IMAGE_LAYOUT_UNDEFINED;
-    toDepth.newLayout                       = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-    toDepth.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    toDepth.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    toDepth.image                           = m_shadowImage;
-    toDepth.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_DEPTH_BIT;
-    toDepth.subresourceRange.levelCount     = 1;
-    toDepth.subresourceRange.layerCount     = activeCascades;
+    VkImageMemoryBarrier2 toDepth = makeImageBarrier(
+        m_shadowImage, VK_IMAGE_ASPECT_DEPTH_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+        0, 1, 0, activeCascades
+    );
 
     VkDependencyInfo dep{};
     dep.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -940,37 +1001,31 @@ void RanchScene::renderShadowPass(const VulkanContext& vk, VkCommandBuffer cmd, 
                            0, sizeof(pc), &pc);
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_shadowRanchPipeline);
-        m_ranchWorld.drawIndirect(cmd, frameIndex, RanchWorld::PASS_CSM0 + c);
+        m_ranchWorld.drawShadowCascade(cmd, frameIndex, c);
 
-        // Cast real-time bouncing slime shadows in cascades 0 (0..21m) & 1 (0..45m)
-        if (c == 0u && (m_pinkC0Count + m_tabbyC0Count) > 0u) {
+        // Cast real-time bouncing slime shadows in cascades 0 (0..18.5m + behind-cam <16m) & 1 (15..32m overlap)
+        auto drawSlimeShadowRange = [&](u32 baseInst, u32 instCount) {
+            if (instCount == 0u) return;
+            DrawPushConstants spc{baseInst, 0, c, 0};
+            vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
+            vkCmdDrawIndexed(cmd, m_slimeBodyMesh.indexCount, instCount, 0, 0, 0);
+        };
+
+        if (c == 0u && (m_pinkC0Count + m_tabbyC0Count + m_shadowOnlyC0Count) > 0u) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_shadowSlimePipeline);
-            if (m_pinkC0Count > 0u) {
-                DrawPushConstants spc{0, 0, c, 0};
-                vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
-                drawMeshInstanced(cmd, m_slimeBodyMesh, m_pinkC0Count);
-            }
-            if (m_tabbyC0Count > 0u) {
-                DrawPushConstants spc{m_pinkCount, 0, c, 0};
-                vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
-                drawMeshInstanced(cmd, m_slimeBodyMesh, m_tabbyC0Count);
-            }
+            bindMeshBuffers(cmd, m_slimeBodyMesh);
+            drawSlimeShadowRange(0u, m_pinkC0Count);
+            drawSlimeShadowRange(m_pinkCount, m_tabbyC0Count);
+            drawSlimeShadowRange(totalVis, m_shadowOnlyC0Count);
         } else if (c == 1u) {
-            // Cascade 1 covers 18..55m: only draw mid-range slimes (skipping C0 slimes already covered by Cascade 0!)
-            const u32 pMid = m_pinkNearCount - m_pinkC0Count;
-            const u32 tMid = m_tabbyNearCount - m_tabbyC0Count;
-            if ((pMid + tMid) > 0u) {
+            // Cascade 1 covers 15..32m (overlapping C0 across the entire 15.3..18.0m blend zone -> zero shadow pop/gap!)
+            const u32 pC1 = m_pinkNearCount - m_pinkC0OnlyCount;
+            const u32 tC1 = m_tabbyNearCount - m_tabbyC0OnlyCount;
+            if ((pC1 + tC1) > 0u) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_shadowSlimePipeline);
-                if (pMid > 0u) {
-                    DrawPushConstants spc{m_pinkC0Count, 0, c, 0};
-                    vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
-                    drawMeshInstanced(cmd, m_slimeBodyMesh, pMid);
-                }
-                if (tMid > 0u) {
-                    DrawPushConstants spc{m_pinkCount + m_tabbyC0Count, 0, c, 0};
-                    vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
-                    drawMeshInstanced(cmd, m_slimeBodyMesh, tMid);
-                }
+                bindMeshBuffers(cmd, m_slimeBodyMesh);
+                drawSlimeShadowRange(m_pinkC0OnlyCount, pC1);
+                drawSlimeShadowRange(m_pinkCount + m_tabbyC0OnlyCount, tC1);
             }
         }
 
@@ -978,26 +1033,19 @@ void RanchScene::renderShadowPass(const VulkanContext& vk, VkCommandBuffer cmd, 
     }
 
     // 6. Transition CSM shadow image -> SHADER_READ_ONLY_OPTIMAL for main pass
-    VkImageMemoryBarrier2 toRead{};
-    toRead.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    toRead.srcStageMask                    = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-    toRead.srcAccessMask                   = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    toRead.dstStageMask                    = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-    toRead.dstAccessMask                   = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-    toRead.oldLayout                       = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-    toRead.newLayout                       = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    toRead.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    toRead.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    toRead.image                           = m_shadowImage;
-    toRead.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_DEPTH_BIT;
-    toRead.subresourceRange.levelCount     = 1;
-    toRead.subresourceRange.layerCount     = activeCascades;
+    VkImageMemoryBarrier2 toRead = makeImageBarrier(
+        m_shadowImage, VK_IMAGE_ASPECT_DEPTH_BIT,
+        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        0, 1, 0, activeCascades
+    );
 
     dep.pImageMemoryBarriers = &toRead;
     vkCmdPipelineBarrier2(cmd, &dep);
     vk.writeGpuTimestamp(cmd, frameIndex, 1);
 
-    // 7. Render main scene into HDR RGBA16F + MSAA 4x offscreen target
+    // 7. Render main scene into HDR + MSAA 4x offscreen target
     m_postProcess.beginHdrMsaaPass(cmd);
 
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout,
@@ -1024,38 +1072,47 @@ void RanchScene::renderShadowPass(const VulkanContext& vk, VkCommandBuffer cmd, 
         }
     }
 
-    // Pass B: Frustum-culled Real Ranch in ONE Multi-Draw Indirect call
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ranchWorldPipeline);
-    m_ranchWorld.drawIndirect(cmd, frameIndex, RanchWorld::PASS_MAIN);
+    // Pass B1: Frustum-culled Real Ranch Opaque (zero discard, A2C=off -> full Early-Z + Hi-Z!)
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ranchWorldOpaquePipeline);
+    m_ranchWorld.drawMainOpaque(cmd, frameIndex);
+
+    // Pass B2: Frustum-culled Real Ranch Alpha-Cutout (GrassUV double-sided + clip() before CSM + MSAA A2C)
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ranchWorldCutoutPipeline);
+    m_ranchWorld.drawMainCutout(cmd, frameIndex);
 
     // Pass C: SkyboxDyno AFTER opaques (depthTest=true at z=1.0 -> Early-Z skips ~70% of pixels!)
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_skyPipeline);
     vkCmdDraw(cmd, 3, 1, 0, 0);
 
-    // Pass D: PremultipliedAlpha Slime Faces (Face LOD: only within 45m)
+    // Pass D: PremultipliedAlpha Slime Faces (Face LOD: only within 32m)
     if (m_pinkNearCount > 0 || m_tabbyNearCount > 0) {
+        bindMeshBuffers(cmd, m_slimeBodyMesh);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_slimeMouthInstPipeline);
         if (m_pinkNearCount > 0) {
             push(0, FACE_MAT_PINK_MOUTH);
-            drawMeshInstanced(cmd, m_slimeBodyMesh, m_pinkNearCount);
+            vkCmdDrawIndexed(cmd, m_slimeBodyMesh.indexCount, m_pinkNearCount, 0, 0, 0);
         }
         if (m_tabbyNearCount > 0) {
             push(m_pinkCount, FACE_MAT_TABBY_MOUTH);
-            drawMeshInstanced(cmd, m_slimeBodyMesh, m_tabbyNearCount);
+            vkCmdDrawIndexed(cmd, m_slimeBodyMesh.indexCount, m_tabbyNearCount, 0, 0, 0);
         }
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_slimeEyesInstPipeline);
         if (m_pinkNearCount > 0) {
             push(0, FACE_MAT_PINK_EYES);
-            drawMeshInstanced(cmd, m_slimeBodyMesh, m_pinkNearCount);
+            vkCmdDrawIndexed(cmd, m_slimeBodyMesh.indexCount, m_pinkNearCount, 0, 0, 0);
         }
         if (m_tabbyNearCount > 0) {
             push(m_pinkCount, FACE_MAT_TABBY_EYES);
-            drawMeshInstanced(cmd, m_slimeBodyMesh, m_tabbyNearCount);
+            vkCmdDrawIndexed(cmd, m_slimeBodyMesh.indexCount, m_tabbyNearCount, 0, 0, 0);
         }
     }
 
-    // Pass E: Procedural GPU Ambient Particles (320 sunlit pollen motes / night fireflies, additive)
+    // Pass E: Ranch Translucent Glass (AlphaBlend, depthWrite=false, drawn after all opaques & slimes)
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ranchWorldGlassPipeline);
+    m_ranchWorld.drawMainGlass(cmd, frameIndex);
+
+    // Pass F: Procedural GPU Ambient Particles (320 sunlit pollen motes / night fireflies, additive)
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ambientParticlesPipe);
     vkCmdDraw(cmd, 320u * 6u, 1u, 0u, 0u);
 
@@ -1083,7 +1140,9 @@ void RanchScene::shutdown(VulkanContext& vk) {
     destroyPipe(m_slimeEyesInstPipeline);
     destroyPipe(m_slimeMouthInstPipeline);
     destroyPipe(m_slimeBodyInstPipeline);
-    destroyPipe(m_ranchWorldPipeline);
+    destroyPipe(m_ranchWorldGlassPipeline);
+    destroyPipe(m_ranchWorldCutoutPipeline);
+    destroyPipe(m_ranchWorldOpaquePipeline);
     destroyPipe(m_skyPipeline);
     destroyPipe(m_shadowSlimePipeline);
     destroyPipe(m_shadowRanchPipeline);

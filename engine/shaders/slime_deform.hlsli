@@ -14,20 +14,8 @@ float3 quatRotate(float4 q, float3 v) {
     return v + q.w * t + cross(q.xyz, t);
 }
 
-// Exact 1:1 Unity Slime Rig & RubberBoneEffect 6-Bone Linear Blend Skinning:
-// - Bones 0,1,3,4 (bone_skin_rig/fro/lef/bac) translate by exact RubberBoneEffect localOffset
-// - Bones 2,5 (bone_skin_bot/top) remain anchored to Appearance -> w_rubber = w[0]+w[1]+w[3]+w[4] baked in vertex color.a
-// - Appearance is at local (0, -0.5, 0) relative to the RigidBody sphere center, rotated by 3D quaternion rotQuat
-void deformSlime1To1(
-    SlimeInstanceData inst,
-    float3 localPos,
-    float3 localNrm,
-    float3 localTan,
-    float  wRubber,
-    out float3 outWorldPos,
-    out float3 outWorldNrm,
-    out float3 outWorldTan
-) {
+// Position-only 6-bone Linear Blend Skinning (used by depth-only CSM shadow pass & shared by deformSlime1To1)
+float3 deformSlimePosOnly(SlimeInstanceData inst, float3 localPos, float wRubber) {
     float4 q      = inst.rotQuat;
     float  sc     = inst.posScale.w;
     float3 rubOff = inst.rubberOffset.xyz;
@@ -43,7 +31,27 @@ void deformSlime1To1(
     float3 bodyPos = (skinnedPos - float3(0.0f, 0.5f, 0.0f)) * sc;
 
     // 3. Rotate by exact 3D RigidBody orientation quaternion q and translate to sphere center
-    outWorldPos = quatRotate(q, bodyPos) + inst.posScale.xyz;
+    return quatRotate(q, bodyPos) + inst.posScale.xyz;
+}
+
+// Exact 1:1 Unity Slime Rig & RubberBoneEffect 6-Bone Linear Blend Skinning:
+// - Bones 0,1,3,4 (bone_skin_rig/fro/lef/bac) translate by exact RubberBoneEffect localOffset
+// - Bones 2,5 (bone_skin_bot/top) remain anchored to Appearance -> w_rubber = w[0]+w[1]+w[3]+w[4] baked in vertex color.a
+// - Appearance is at local (0, -0.5, 0) relative to the RigidBody sphere center, rotated by 3D quaternion rotQuat
+void deformSlime1To1(
+    SlimeInstanceData inst,
+    float3 localPos,
+    float3 localNrm,
+    float3 localTan,
+    float  wRubber,
+    out float3 outWorldPos,
+    out float3 outWorldNrm,
+    out float3 outWorldTan
+) {
+    outWorldPos = deformSlimePosOnly(inst, localPos, wRubber);
+
+    float4 q      = inst.rotQuat;
+    float3 rubOff = inst.rubberOffset.xyz;
 
     // 4. Gently adapt surface normal to rubber sag/lag so glossy highlight tracks the deformed jelly
     float3 nMod = normalize(localNrm - float3(rubOff.x, rubOff.y * 0.55f, rubOff.z) * (wRubber * 0.45f));

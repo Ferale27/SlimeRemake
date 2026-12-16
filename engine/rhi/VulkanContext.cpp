@@ -156,7 +156,6 @@ bool VulkanContext::init(Window& window, bool enableValidation) {
         return false;
     }
 
-    if (!createDepthResources()) { shutdown(); return false; }
     if (!createUploadContext()) { shutdown(); return false; }
     if (!createFrameSync()) { shutdown(); return false; }
 
@@ -459,7 +458,18 @@ bool VulkanContext::recreateSwapchainAndDepth(Window& window) {
             window.pixelWidth(), window.pixelHeight())) {
         return false;
     }
-    return createDepthResources();
+    if (m_depthImage != VK_NULL_HANDLE) {
+        return createDepthResources();
+    }
+    return true;
+}
+
+bool VulkanContext::prepareSwapchain(Window& window) {
+    if (window.isMinimized()) return true;
+    if (window.consumeResizedFlag()) {
+        return recreateSwapchainAndDepth(window);
+    }
+    return true;
 }
 
 bool VulkanContext::createUploadContext() {
@@ -593,13 +603,20 @@ bool VulkanContext::drawFrame(
     Window&                      window,
     const RenderCallback&        renderCallback,
     const std::filesystem::path* screenshotOutPath,
-    const RenderCallback&        prePassCallback
+    const RenderCallback&        prePassCallback,
+    bool                         useSwapchainDepth
 ) {
     if (window.isMinimized()) return true;
 
     if (window.consumeResizedFlag()) {
         if (!recreateSwapchainAndDepth(window)) {
             return true;
+        }
+    }
+
+    if (useSwapchainDepth && m_depthImage == VK_NULL_HANDLE) {
+        if (!createDepthResources()) {
+            return false;
         }
     }
 
@@ -654,7 +671,7 @@ bool VulkanContext::drawFrame(
     const bool doScreenshot = (screenshotOutPath != nullptr);
     if (doScreenshot) {
         const VkDeviceSize readbackBytes = static_cast<VkDeviceSize>(extent.width) * extent.height * 4u;
-        if (!createGpuBuffer(*this, readbackBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, readbackBuf)) {
+        if (!createGpuBuffer(*this, readbackBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, BufferAccess::HostRead, readbackBuf)) {
             log::warn("Failed to allocate screenshot readback buffer");
         }
     }
@@ -676,39 +693,29 @@ bool VulkanContext::drawFrame(
         prePassCallback(cmd, m_currentFrame, extent);
     }
 
-    // Transition Color UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL & Depth UNDEFINED -> DEPTH_ATTACHMENT_OPTIMAL
+    // Transition swapchain Color UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL (+ optional Depth if scene needs it)
     std::array<VkImageMemoryBarrier2, 2> preBarriers{};
-    preBarriers[0].sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    preBarriers[0].srcStageMask                    = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    preBarriers[0].srcAccessMask                   = VK_ACCESS_2_NONE;
-    preBarriers[0].dstStageMask                    = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    preBarriers[0].dstAccessMask                   = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-    preBarriers[0].oldLayout                       = VK_IMAGE_LAYOUT_UNDEFINED;
-    preBarriers[0].newLayout                       = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    preBarriers[0].srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    preBarriers[0].dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    preBarriers[0].image                           = swapImage;
-    preBarriers[0].subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-    preBarriers[0].subresourceRange.levelCount     = 1;
-    preBarriers[0].subresourceRange.layerCount     = 1;
-
-    preBarriers[1].sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    preBarriers[1].srcStageMask                    = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-    preBarriers[1].srcAccessMask                   = VK_ACCESS_2_NONE;
-    preBarriers[1].dstStageMask                    = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-    preBarriers[1].dstAccessMask                   = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-    preBarriers[1].oldLayout                       = VK_IMAGE_LAYOUT_UNDEFINED;
-    preBarriers[1].newLayout                       = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-    preBarriers[1].srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    preBarriers[1].dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    preBarriers[1].image                           = m_depthImage;
-    preBarriers[1].subresourceRange.aspectMask     = VK_IMAGE_ASPECT_DEPTH_BIT;
-    preBarriers[1].subresourceRange.levelCount     = 1;
-    preBarriers[1].subresourceRange.layerCount     = 1;
+    preBarriers[0] = makeImageBarrier(
+        swapImage, VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_NONE,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+    );
+    u32 preBarrierCount = 1;
+    if (useSwapchainDepth) {
+        preBarriers[1] = makeImageBarrier(
+            m_depthImage, VK_IMAGE_ASPECT_DEPTH_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_NONE,
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+        );
+        preBarrierCount = 2;
+    }
 
     VkDependencyInfo preDep{};
     preDep.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    preDep.imageMemoryBarrierCount = static_cast<u32>(preBarriers.size());
+    preDep.imageMemoryBarrierCount = preBarrierCount;
     preDep.pImageMemoryBarriers    = preBarriers.data();
     vkCmdPipelineBarrier2(cmd, &preDep);
 
@@ -716,16 +723,15 @@ bool VulkanContext::drawFrame(
     colorAtt.sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     colorAtt.imageView   = swapView;
     colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    colorAtt.loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    colorAtt.loadOp      = VK_ATTACHMENT_LOAD_OP_DONT_CARE; // Fullscreen composite/sky overwrites 100% of pixels
     colorAtt.storeOp     = VK_ATTACHMENT_STORE_OP_STORE;
-    colorAtt.clearValue  = {{{0.14f, 0.52f, 0.88f, 1.0f}}};
 
     VkRenderingAttachmentInfo depthAtt{};
-    depthAtt.sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    depthAtt.imageView   = m_depthImageView;
-    depthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-    depthAtt.loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    depthAtt.storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depthAtt.sType                   = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    depthAtt.imageView               = m_depthImageView;
+    depthAtt.imageLayout             = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    depthAtt.loadOp                  = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depthAtt.storeOp                 = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     depthAtt.clearValue.depthStencil = {1.0f, 0};
 
     VkRenderingInfo renderInfo{};
@@ -735,7 +741,7 @@ bool VulkanContext::drawFrame(
     renderInfo.layerCount           = 1;
     renderInfo.colorAttachmentCount = 1;
     renderInfo.pColorAttachments    = &colorAtt;
-    renderInfo.pDepthAttachment     = &depthAtt;
+    renderInfo.pDepthAttachment     = useSwapchainDepth ? &depthAtt : nullptr;
 
     vkCmdBeginRendering(cmd, &renderInfo);
 
@@ -762,21 +768,12 @@ bool VulkanContext::drawFrame(
     }
 
     if (doScreenshot && readbackBuf.valid()) {
-        VkImageMemoryBarrier2 toTransfer{};
-        toTransfer.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        toTransfer.srcStageMask                    = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-        toTransfer.srcAccessMask                   = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-        toTransfer.dstStageMask                    = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-        toTransfer.dstAccessMask                   = VK_ACCESS_2_TRANSFER_READ_BIT;
-        toTransfer.oldLayout                       = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        toTransfer.newLayout                       = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        toTransfer.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-        toTransfer.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-        toTransfer.image                           = swapImage;
-        toTransfer.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-        toTransfer.subresourceRange.levelCount     = 1;
-        toTransfer.subresourceRange.layerCount     = 1;
-
+        VkImageMemoryBarrier2 toTransfer = makeImageBarrier(
+            swapImage, VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT
+        );
         VkDependencyInfo depT{};
         depT.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
         depT.imageMemoryBarrierCount = 1;
@@ -789,39 +786,21 @@ bool VulkanContext::drawFrame(
         copy.imageExtent                 = {extent.width, extent.height, 1};
         vkCmdCopyImageToBuffer(cmd, swapImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuf.buffer, 1, &copy);
 
-        VkImageMemoryBarrier2 toPresent{};
-        toPresent.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        toPresent.srcStageMask                    = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-        toPresent.srcAccessMask                   = VK_ACCESS_2_TRANSFER_READ_BIT;
-        toPresent.dstStageMask                    = VK_PIPELINE_STAGE_2_NONE;
-        toPresent.dstAccessMask                   = VK_ACCESS_2_NONE;
-        toPresent.oldLayout                       = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        toPresent.newLayout                       = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        toPresent.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-        toPresent.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-        toPresent.image                           = swapImage;
-        toPresent.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-        toPresent.subresourceRange.levelCount     = 1;
-        toPresent.subresourceRange.layerCount     = 1;
-
+        VkImageMemoryBarrier2 toPresent = makeImageBarrier(
+            swapImage, VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE
+        );
         depT.pImageMemoryBarriers = &toPresent;
         vkCmdPipelineBarrier2(cmd, &depT);
     } else {
-        VkImageMemoryBarrier2 toPresent{};
-        toPresent.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        toPresent.srcStageMask                    = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-        toPresent.srcAccessMask                   = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-        toPresent.dstStageMask                    = VK_PIPELINE_STAGE_2_NONE;
-        toPresent.dstAccessMask                   = VK_ACCESS_2_NONE;
-        toPresent.oldLayout                       = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        toPresent.newLayout                       = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        toPresent.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-        toPresent.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-        toPresent.image                           = swapImage;
-        toPresent.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-        toPresent.subresourceRange.levelCount     = 1;
-        toPresent.subresourceRange.layerCount     = 1;
-
+        VkImageMemoryBarrier2 toPresent = makeImageBarrier(
+            swapImage, VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE
+        );
         VkDependencyInfo depP{};
         depP.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
         depP.imageMemoryBarrierCount = 1;

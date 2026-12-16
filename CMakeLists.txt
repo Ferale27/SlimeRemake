@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(SLIME_ENABLE_VALIDATION "Enable Vulkan Validation Layers by default" ON)
+option(SLIME_ENABLE_VALIDATION "Enable Vulkan Validation Layers in Debug builds" ON)
 
 # ==============================================================================
 # Dependencies (Vulkan SDK + vcpkg)
@@ -81,6 +81,31 @@ foreach(SHADER_SRC ${SLIME_SHADER_SOURCES})
     list(APPEND SLIME_SHADER_OUTPUTS "${SHADER_OUT}")
 endforeach()
 
+# Dedicated Alpha-Cutout variant of ranch_world.frag.hlsl (clip() before CSM shadow)
+set(RANCH_CUTOUT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/engine/shaders/ranch_world.frag.hlsl")
+set(RANCH_CUTOUT_OUT "${SLIME_SHADER_OUT_DIR}/ranch_world_cutout.frag.hlsl.spv")
+add_custom_command(
+    OUTPUT "${RANCH_CUTOUT_OUT}"
+    COMMAND "${DXC_EXECUTABLE}"
+        -spirv
+        -fspv-target-env=vulkan1.3
+        -I "${CMAKE_CURRENT_SOURCE_DIR}/engine/shaders"
+        -T ps_6_6
+        -E PSMain
+        -HV 2021
+        -DRANCH_CUTOUT=1
+        -WX
+        "$<$<CONFIG:Debug>:-Zi>"
+        "$<$<CONFIG:Debug>:-Od>"
+        "$<$<NOT:$<CONFIG:Debug>>:-O3>"
+        -Fo "${RANCH_CUTOUT_OUT}"
+        "${RANCH_CUTOUT_SRC}"
+    DEPENDS "${RANCH_CUTOUT_SRC}" ${SLIME_SHADER_HEADERS}
+    COMMENT "Compiling HLSL (ps_6_6 -DRANCH_CUTOUT=1) -> ranch_world_cutout.frag.hlsl.spv"
+    VERBATIM
+)
+list(APPEND SLIME_SHADER_OUTPUTS "${RANCH_CUTOUT_OUT}")
+
 add_custom_target(SlimeShaders ALL DEPENDS ${SLIME_SHADER_OUTPUTS})
 
 # ==============================================================================
@@ -125,6 +150,7 @@ set(SLIME_ENGINE_HEADERS
     engine/gameplay/PlayerController.hpp
     engine/gameplay/PhysicsParityTest.hpp
     engine/sim/SlimeECS.hpp
+    engine/scene/SceneTypes.hpp
     engine/scene/ShowcaseScene.hpp
     engine/scene/RanchScene.hpp
 )
@@ -155,8 +181,8 @@ target_compile_definitions(SlimeEngine PRIVATE
     GLM_FORCE_RADIANS
     GLM_FORCE_DEPTH_ZERO_TO_ONE
     # Right-Handed is GLM's default (never define GLM_FORCE_LEFT_HANDED; GLM checks #ifdef)
-    $<$<BOOL:${SLIME_ENABLE_VALIDATION}>:SLIME_VALIDATION_DEFAULT=1>
-    $<$<NOT:$<BOOL:${SLIME_ENABLE_VALIDATION}>>:SLIME_VALIDATION_DEFAULT=0>
+    $<$<AND:$<BOOL:${SLIME_ENABLE_VALIDATION}>,$<CONFIG:Debug>>:SLIME_VALIDATION_DEFAULT=1>
+    $<$<NOT:$<AND:$<BOOL:${SLIME_ENABLE_VALIDATION}>,$<CONFIG:Debug>>>:SLIME_VALIDATION_DEFAULT=0>
 )
 
 if(WIN32)

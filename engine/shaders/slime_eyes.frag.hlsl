@@ -58,7 +58,9 @@ float4 PSMain(SlimeFaceVSOut input) : SV_Target0 {
     }
 
     // 4. Tangent-space view vector for eye parallax & dynamic glare (lines 340-354)
-    float3 Vw = normalize(gScene.cameraPosTime.xyz - input.worldPos);
+    float3 camVec   = gScene.cameraPosTime.xyz - input.worldPos;
+    float  viewDist = length(camVec);
+    float3 Vw       = camVec / max(viewDist, 1e-5f);
     float3 Vt = normalize(float3(
         dot(Vw, normalize(input.worldT)),
         dot(Vw, normalize(input.worldB)),
@@ -86,7 +88,12 @@ float4 PSMain(SlimeFaceVSOut input) : SV_Target0 {
     glareRaw = saturate(glareRaw);
     float  glare = glareRaw * glareRaw * (3.0f - 2.0f * glareRaw) * mat.extraParams.x * maskSoft;
 
-    // Premultiplied Alpha output converted cleanly to linear for sRGB swapchain
-    float3 outLinear = srgbToLinear(eyeGamma) * alpha + srgbToLinear(float3(glare, glare, glare));
+    // Add glare in Gamma space (matching original DXBC) + atmospheric fog so mid-distance faces blend cleanly
+    eyeGamma += float3(glare, glare, glare);
+    float fogFactor = 0.0f;
+    eyeGamma = applyAtmosphericFog(eyeGamma, input.worldPos, -Vw, viewDist, fogFactor);
+
+    // Premultiplied Alpha output converted cleanly to linear for HDR/sRGB target
+    float3 outLinear = srgbToLinear(eyeGamma) * alpha;
     return float4(outLinear, alpha);
 }

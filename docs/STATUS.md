@@ -1,6 +1,28 @@
 # SlimeEngine — Estado del Proyecto (`STATUS.md` — Pizarra Viva)
 
-## Fase Actual: Micro-hito G2 ("Casa y Rancho Next-Gen") COMPLETADO
+## Fase Actual: Micro-hito G3 ("Paridad 1:1 de Materiales/Texturas + Optimización GPU/CPU + KISS") COMPLETADO
+
+### Logros Verificados en Micro-hito G3 (Core Ultra 7 265K + NVIDIA RTX 3060 12 GB)
+1. **Paridad 1:1 de Materiales, Texturas y Shaders (`extract_ranch.py`, `RanchWorld.cpp`, `ranch_world.vert/frag.hlsl`, `slime_*.hlsl`)**:
+   - **`SR/Paintlight/Triplanar Topper`**: fórmula exacta DXBC de `_TopperCoverage` (`saturate(N.y)^2 * cov * 1.25` + `_ToporBottom`, eliminando topper falso sobre muros verticales de ladrillo), preservación independiente de `_Depth` y `_TopperDepth`, escala triplanar `float2` (`scales0.xy`), `_UseMeshUVs` fiel y corrección de signo Y en el relieve de madera/roca.
+   - **`SR/Actor/Recolor x8`**: soporte real de `_NRMTriplanar` (muestreo UV0 1:1 a `1.0×` en los 12 materiales con mapa normal horneado), `lightCol` acoplado al ciclo día/noche y eliminación del hack de arbustos `wRB`.
+   - **`SR/Paintlight/Leaves`, `GrassUV`, `RanchWindow` y Cristales**: copas de árboles opacas en triplanar con `_CoreTex` Fresnel (sin falso cutout), césped `CullNone` sin sombras cuadradas sólidas, ventanas con `_ST` + 3 capas de paralaje corregido + normal de vidrio, y soporte `AlphaBlend` para cristales translúcidos (`glassScreens`, `Vac Glass`, `Lab_Fab_Glass`).
+   - **Slime Faces**: niebla atmosférica en ojos/boca (`applyAtmosphericFog`), destello ocular en espacio Gamma (`srgbToLinear(eyeGamma + glare) * alpha`) y base de cuerpo deduplicada en `slime_body_common.hlsli`.
+   - **Carga y VRAM de Texturas (`Texture.cpp`, `BindlessHeap.cpp`, `MeshLoader.cpp`)**: poda de 6 materiales sin instancias y 12 PNG huérfanos (**60 materiales, 126 texturas, 1.229 instancias**), compresión sin pérdida **`R8_UNORM` + swizzle `(R,R,R,1)` en 40/126 texturas** de un canal (~86 MB VRAM ahorrados), **carga en 1 solo envío GPU** (`beginBatch`/`flushBatch`) y `readSmeshCpu` compartido.
+2. **Optimización GPU, CPU, Corrección de Bugs y KISS (`VulkanContext`, `PostProcess`, `Buffer`, `RanchScene`, `PlayerController`, `PhysicsWorld`, `SlimeSolver`, `CMakeLists.txt`)**:
+   - **Ranch MDI particionado (`Opaque=1.089` / `Cutout=133` / `Glass=7`)**: variante `ranch_world.frag.hlsl.spv` sin `discard`/`alphaToCoverage` habilita Early-Z + Hi-Z en todo el Rancho opaco, mientras `ranch_world_cutout.frag.hlsl.spv` (`-DRANCH_CUTOUT=1`) ejecuta `clip()` antes de muestrear CSM.
+   - **HDR `B10G11R11_UFLOAT_PACK32` (con fallback `RGBA16F`)** en MSAA 4× + Resolve + Bloom (-50% ancho de banda HDR/Bloom), **sampler `VK_FILTER_NEAREST`** en profundidad `D32_SFLOAT` para GTAO/Blur (elimina halos en siluetas), batching de 4 barreras extra y eliminación del depth buffer/clear sin uso en el pase de swapchain del Rancho.
+   - **CSM & Slimes**: PCF escalonado por cascada (4-tap Vogel rotado con hash `frac` sin `sin()` en C0/C1 + 1-tap HW 2×2 en C2), solapamiento C0 (`0..18.5 m`) / C1 (`15..32 m`) que elimina el corte de sombra de slimes en 18–21 m, separación de slimes detrás de cámara en bucket exclusivo de sombra C0, culling por `renderPos` y escritura lineal WC al SSBO; poda de casters pequeños y césped en CSM + `deformSlimePosOnly`.
+   - **Corrección y KISS**: sincronización limpia de resize (`prepareSwapchain` antes de `ensurePostSize`), *latch* de salto `Space` a 600+ FPS + interpolación de cámara en `PlayerController`, `BufferAccess::HostRead` cacheado para capturas (`HOST_COHERENT`), fix de fuga de inicialización parcial en `PhysicsWorld`, `SlimeSolver` con 1 lectura `HeightGrid` por tick + snapshot paralelo + rechazo AVX2 8-wide en Pass 3b + clamp al suelo en Jacobi, eliminación de `sanity.comp.hlsl` y `exprId` muerto, `SceneTypes.hpp` y `makeImageBarrier` compartidos.
+3. **Verificación y Benchmarks Release Finales (1.000 frames sostenidos, 1280×720, RTX 3060 12 GB, MSAA 4× + HDR + CSM 3×2048² + GTAO + Bloom)**:
+   - Compilación Release limpia: **0 errores y 0 warnings** de MSVC y `dxc -WX` (`SLIME_VALIDATION_DEFAULT` solo en Debug; `--smoke-test` fuerza validación ON).
+   - `--test-physics`: **12/12 PASS**; `--smoke-test --stress-test` y `--phase2-viewer --smoke-test`: **0 errores y 0 warnings** de `VK_LAYER_KHRONOS_validation`.
+   - **250 slimes (1.000f)**: **609.3 → 743.3 FPS (+22.0%)** | `Frame: 1.641 → 1.345 ms` | `GPU Total: 1.613 → 1.318 ms (-18.3%)` (`CSM 0.360`, `MainHDR 0.815`, `GTAO 0.076`, `Bloom 0.046`, `Composite 0.021 ms`, `Solver 0.018 / 0.080 ms`).
+   - **5.000 slimes (1.000f)**: **471.7 → 649.4 FPS (+37.7%)** | `Frame: 2.120 → 1.540 ms` | `GPU Total: 2.096 → 1.513 ms (-27.8%)` (`CSM 0.587`, `MainHDR 0.777 [-39.1%]`, `GTAO 0.089 [-39.9%]`, `Bloom 0.039`, `Composite 0.021 ms`, `Solver 0.133 / 0.589 ms`).
+
+---
+
+## Fase Anterior: Micro-hito G2 ("Casa y Rancho Next-Gen") COMPLETADO
 
 ### Logros Verificados en Micro-hito G2 (Core Ultra 7 265K + NVIDIA RTX 3060 12 GB)
 1. **Pipeline HDR (`R16G16B16A16_SFLOAT`) + MSAA 4× + GTAO + Bloom Dual-Kawase (`engine/rhi/PostProcess.hpp/.cpp`)**:

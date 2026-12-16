@@ -124,15 +124,24 @@ glm::vec3 stepPlayerKinematics(
 }
 
 void PlayerController::init(const glm::vec3& spawnPos) {
-    m_feetPos = spawnPos;
-    m_eyePos  = spawnPos + glm::vec3(0.0f, 1.55f, 0.0f);
-    m_yaw     = 0.0f;
-    m_pitch   = -0.05f;
-    m_state   = {};
-    m_vacMode = VacMode::None;
-    m_shootTimer   = 0.0f;
-    m_burstPending = false;
-    m_selectedSlot = 0;
+    m_prevFeetPos      = spawnPos;
+    m_feetPos          = spawnPos;
+    m_eyePos           = spawnPos + glm::vec3(0.0f, 1.55f, 0.0f);
+    m_actualVel        = glm::vec3(0.0f);
+    m_yaw              = 0.0f;
+    m_pitch            = -0.05f;
+    m_fixedAccum       = 0.0f;
+    m_jumpPressedLatch = false;
+    m_state            = {};
+    m_vacMode          = VacMode::None;
+    m_shootTimer       = 0.0f;
+    m_burstPending     = false;
+    m_launchedHeld     = false;
+    m_prevLeftDown     = false;
+    m_prevRightDown    = false;
+    m_prevVacOrigin    = vacNozzlePosition();
+    m_hasPrevVacOrigin = false;
+    m_selectedSlot     = 0;
     // Start with a few slimes preloaded in slots 1 & 2 so left-click shooting works right away!
     m_ammo[0] = {0, 10}; // 10 Pink Slimes
     m_ammo[1] = {1, 10}; // 10 Tabby Slimes
@@ -158,11 +167,26 @@ glm::vec3 PlayerController::rightDir() const noexcept {
     };
 }
 
+glm::vec3 PlayerController::upDir() const noexcept {
+    // Exact camera up = rightDir × forwardDir
+    const f32 sp = std::sin(m_pitch);
+    const f32 cp = std::cos(m_pitch);
+    return {
+        -std::sin(m_yaw) * sp,
+        cp,
+        -std::cos(m_yaw) * sp,
+    };
+}
+
 glm::vec3 PlayerController::vacNozzlePosition() const noexcept {
-    return m_eyePos + forwardDir() * 0.85f + rightDir() * 0.28f - glm::vec3(0.0f, 0.22f, 0.0f);
+    // Exact SimplePlayer -> FPSCamera -> vac shape local offset: (0.18, -0.13, 0.80)
+    return m_eyePos + forwardDir() * 0.80f + rightDir() * 0.18f - upDir() * 0.13f;
 }
 
 void PlayerController::update(const FrameInput& input, PhysicsWorld& physics, f32 dt, bool mouseLookEnabled) {
+    m_prevVacOrigin    = vacNozzlePosition();
+    m_hasPrevVacOrigin = true;
+
     if (mouseLookEnabled) {
         m_yaw   -= input.mouseDeltaX * 0.0024f;
         m_pitch -= input.mouseDeltaY * 0.0024f;
@@ -173,11 +197,20 @@ void PlayerController::update(const FrameInput& input, PhysicsWorld& physics, f3
         m_selectedSlot = static_cast<u32>(input.pressedExpression);
     }
 
-    // Vacpack mode (Right Mouse = Vac, Left Mouse = Shoot, E = AirBurst)
-    if (input.rightMouseDown) {
-        m_vacMode = VacMode::Vac;
-    } else if (input.leftMouseDown) {
+    // WeaponVacuum::Update() resets launchedHeld on fresh attack/vac/burst press
+    const bool leftPressed  = input.leftMouseDown && !m_prevLeftDown;
+    const bool rightPressed = input.rightMouseDown && !m_prevRightDown;
+    m_prevLeftDown  = input.leftMouseDown;
+    m_prevRightDown = input.rightMouseDown;
+    if (leftPressed || rightPressed || input.pressedE) {
+        m_launchedHeld = false;
+    }
+
+    // Vacpack mode (Left Mouse = Shoot takes priority over Right Mouse = Vac if held, matching WeaponVacuum)
+    if (input.leftMouseDown) {
         m_vacMode = VacMode::Shoot;
+    } else if (input.rightMouseDown) {
+        m_vacMode = VacMode::Vac;
     } else {
         m_vacMode = VacMode::None;
     }
@@ -192,16 +225,24 @@ void PlayerController::update(const FrameInput& input, PhysicsWorld& physics, f3
     const glm::vec3 fwdXZ{std::sin(m_yaw), 0.0f, std::cos(m_yaw)};
     const glm::vec3 rgtXZ = rightDir();
 
+    // Latch edge-triggered jump across high-FPS frames where m_fixedAccum < FIXED_DT
+    if (input.pressedSpace) {
+        m_jumpPressedLatch = true;
+    }
+
     PlayerMoveInputs moveIn{};
     moveIn.moveForward = (input.keyW ? 1.0f : 0.0f) - (input.keyS ? 1.0f : 0.0f);
     moveIn.moveRight   = (input.keyD ? 1.0f : 0.0f) - (input.keyA ? 1.0f : 0.0f);
     moveIn.jumpHeld    = input.keySpace;
-    moveIn.jumpPressed = input.pressedSpace;
     moveIn.sprintHeld  = input.keyShift;
 
     // Fixed 60 Hz physics loop matching Unity FixedUpdate
     m_fixedAccum = std::min(m_fixedAccum + dt, 0.1f);
     while (m_fixedAccum >= PlayerConstants::FIXED_DT) {
+        moveIn.jumpPressed = m_jumpPressedLatch;
+        m_jumpPressedLatch = false;
+
+        m_prevFeetPos = m_feetPos;
         const glm::vec3 desiredVel = stepPlayerKinematics(
             m_state,
             moveIn,
@@ -211,17 +252,32 @@ void PlayerController::update(const FrameInput& input, PhysicsWorld& physics, f3
             m_actualVel.y,
             PlayerConstants::FIXED_DT
         );
-        moveIn.jumpPressed = false; // edge-triggered on first fixed tick
 
         const CharacterMoveResult res = physics.movePlayer(desiredVel, PlayerConstants::FIXED_DT);
-        m_feetPos            = res.feetPos;
-        m_actualVel          = res.actualVel;
-        m_state.grounded     = res.grounded;
-        m_state.headContact  = res.headContact;
-        m_eyePos             = physics.playerEyePosition();
+        m_feetPos           = res.feetPos;
+        m_actualVel         = res.actualVel;
+        m_state.grounded    = res.grounded;
+        m_state.headContact = res.headContact;
 
         m_fixedAccum -= PlayerConstants::FIXED_DT;
     }
+
+    // Smooth display-rate camera interpolation between 60 Hz fixed ticks
+    const f32 alpha = std::clamp(m_fixedAccum / PlayerConstants::FIXED_DT, 0.0f, 1.0f);
+    const glm::vec3 interpFeet = m_prevFeetPos + (m_feetPos - m_prevFeetPos) * alpha;
+    m_eyePos = interpFeet + glm::vec3(0.0f, 1.55f, 0.0f);
+}
+
+bool PlayerController::hasAmmoSpace(u8 typeId) const noexcept {
+    for (const auto& s : m_ammo) {
+        if (s.count > 0 && s.typeId == typeId && s.count < PlayerConstants::VAC_SLOT_CAPACITY) {
+            return true;
+        }
+    }
+    for (const auto& s : m_ammo) {
+        if (s.count == 0) return true;
+    }
+    return false;
 }
 
 bool PlayerController::tryAddAmmo(u8 typeId) {
@@ -243,8 +299,19 @@ bool PlayerController::tryAddAmmo(u8 typeId) {
     return false;
 }
 
+bool PlayerController::consumeShootHeldRequest(glm::vec3& outOrigin, glm::vec3& outDir) {
+    if (m_vacMode != VacMode::Shoot || m_shootTimer > 0.0f || m_launchedHeld) {
+        return false;
+    }
+    outOrigin      = vacNozzlePosition();
+    outDir         = forwardDir();
+    m_shootTimer   = PlayerConstants::VAC_SHOOT_COOLDOWN;
+    m_launchedHeld = true;
+    return true;
+}
+
 bool PlayerController::consumeShootRequest(u8& outTypeId, glm::vec3& outOrigin, glm::vec3& outDir) {
-    if (m_vacMode != VacMode::Shoot || m_shootTimer > 0.0f) {
+    if (m_vacMode != VacMode::Shoot || m_shootTimer > 0.0f || m_launchedHeld) {
         return false;
     }
     AmmoSlot& slot = m_ammo[m_selectedSlot];
@@ -263,9 +330,9 @@ bool PlayerController::consumeShootRequest(u8& outTypeId, glm::vec3& outOrigin, 
 
     AmmoSlot& activeSlot = m_ammo[m_selectedSlot];
     --activeSlot.count;
-    outTypeId = activeSlot.typeId;
-    outOrigin = vacNozzlePosition() + forwardDir() * 0.45f;
-    outDir    = forwardDir();
+    outTypeId    = activeSlot.typeId;
+    outOrigin    = vacNozzlePosition();
+    outDir       = forwardDir();
     m_shootTimer = PlayerConstants::VAC_SHOOT_COOLDOWN;
     return true;
 }

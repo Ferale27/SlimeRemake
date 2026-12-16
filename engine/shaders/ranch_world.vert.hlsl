@@ -51,14 +51,22 @@ RanchWorldVSOut VSMain(RanchVSInput v, uint instanceId : SV_InstanceID) {
 
     float4 wp = mul(inst.model, float4(v.pos, 1.0f));
 
-    // Gentle breeze animation on alpha-cutout foliage & grass tufts (objGrassThin02, objTreeLeaves01)
-    if (gRanchMatsVS[inst.matIdx].flags.z > 0.05f) {
+    // Gentle breeze animation:
+    // - Cutout grass tufts (flags.z > 0.05): taller blade sway from root to tip
+    // - Tree leaf canopies (matMode == 3): very subtle whole-canopy rustle
+    float4 mFlags = gRanchMatsVS[inst.matIdx].flags;
+    if (mFlags.z > 0.05f) {
         float t      = gScene.cameraPosTime.w;
         float height = saturate(max(v.pos.y, 0.0f) * 1.15f);
         float phase  = wp.x * 0.65f + wp.z * 0.55f + t * 2.15f;
         float gust   = sin(phase) + 0.35f * sin(phase * 2.3f + 1.1f);
         wp.x += gust * 0.055f * height;
         wp.z += cos(phase * 0.85f) * 0.040f * height;
+    } else if (abs(mFlags.w - 3.0f) < 0.25f) {
+        float t     = gScene.cameraPosTime.w;
+        float phase = wp.x * 0.45f + wp.z * 0.40f + wp.y * 0.30f + t * 1.65f;
+        wp.x += sin(phase) * 0.022f;
+        wp.z += cos(phase * 0.85f) * 0.018f;
     }
 
     float3 wn = normalize(mul((float3x3)inst.normalMat, v.normal));

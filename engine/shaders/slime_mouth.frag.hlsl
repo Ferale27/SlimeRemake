@@ -42,10 +42,12 @@ float4 PSMain(SlimeFaceVSOut input) : SV_Target0 {
     float2 mouthUV_u = (wiggledUV + scaledUV) * 0.5f;
 
     // 3. Tangent-space view vector for 3D mouth cavity parallax (lines 465-483)
-    float3 T  = normalize(input.worldT);
-    float3 B  = normalize(input.worldB);
-    float3 N  = normalize(input.worldN);
-    float3 Vw = normalize(gScene.cameraPosTime.xyz - input.worldPos);
+    float3 T        = normalize(input.worldT);
+    float3 B        = normalize(input.worldB);
+    float3 N        = normalize(input.worldN);
+    float3 camVec   = gScene.cameraPosTime.xyz - input.worldPos;
+    float  viewDist = length(camVec);
+    float3 Vw       = camVec / max(viewDist, 1e-5f);
 
     float2 viewTB = float2(dot(T, Vw), dot(B, Vw));
     float2 uvRim_u   = saturate(mouthUV_u + viewTB *  0.0225f + float2(0.0f, 0.005f));
@@ -97,8 +99,10 @@ float4 PSMain(SlimeFaceVSOut input) : SV_Target0 {
     float3 lower = lerp(mat.color0.rgb, mat.color1.rgb, gradMid);
     float3 mouthGamma = lerp(lower, upper, blendT);
 
-    // Subtle interior rim darkening for crisp mouth definition
+    // Subtle interior rim darkening for crisp mouth definition + atmospheric fog
     mouthGamma *= lerp(0.82f, 1.0f, midMask);
+    float fogFactor = 0.0f;
+    mouthGamma = applyAtmosphericFog(mouthGamma, input.worldPos, -Vw, viewDist, fogFactor);
 
     float3 outLinear = srgbToLinear(mouthGamma) * alpha;
     return float4(outLinear, alpha);

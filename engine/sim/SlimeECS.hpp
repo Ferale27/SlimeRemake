@@ -17,6 +17,7 @@
 namespace slime {
 
 class PlayerController;
+class PhysicsWorld;
 
 struct HeightGrid {
     u32              res       = 0;
@@ -33,6 +34,8 @@ struct HeightGrid {
     [[nodiscard]] bool load(const std::filesystem::path& path);
     void sample(f32 x, f32 z, f32& outHeight, glm::vec3& outNormal) const noexcept;
     [[nodiscard]] f32 sampleHeightOnly(f32 x, f32 z) const noexcept;
+    [[nodiscard]] f32 sampleHeightWithCell(f32 x, f32 z, u32& outIdx00) const noexcept;
+    [[nodiscard]] glm::vec3 normalAtCell(u32 idx00) const noexcept;
 };
 
 struct alignas(16) SlimeInstanceGpu {
@@ -122,6 +125,13 @@ struct SlimeWorldSoA {
     f32* scootDirZ       = nullptr;
     f32* vacCooldown     = nullptr;
 
+    // 1:1 WeaponVacuum / VacJoint SoA state (zero dynamic allocations)
+    f32* vacAnchorX      = nullptr; // Local X of VacJoint anchor in vacOrigin basis (camRight)
+    f32* vacAnchorY      = nullptr; // Local Y of VacJoint anchor in vacOrigin basis (camUp)
+    f32* vacAnchorZ      = nullptr; // Local Z of VacJoint anchor in vacOrigin basis (camFwd)
+    f32* scaleAnim       = nullptr; // Visual scale [0.1..1.0] for shoot pop-out & consume slurp-in
+    f32* vacScaleTimer   = nullptr; // Countdown timer for shoot (0.1s) / consume (0.2s) scale tween
+
     // RubberBoneEffect (RubberType.Slime, 1:1 world-space point mass + cached Appearance-local offset)
     f32* rubPosX         = nullptr;
     f32* rubPosY         = nullptr;
@@ -136,9 +146,9 @@ struct SlimeWorldSoA {
 
     u8*  moveMode        = nullptr; // 0 = IDLE, 1 = SCOOT, 2 = JUMP
     u8*  isGrounded      = nullptr; // 1 when distToGround <= 1.3 * r
-    u8*  vacHeld         = nullptr; // 1 when currently pulled by Vacpack
+    u8*  vacHeld         = nullptr; // 1 when captive/consuming/held by Vacpack
+    u8*  vacState        = nullptr; // 0 = Free, 1 = Captive (VacJoint), 2 = Consuming, 3 = Held (LockPos)
     u8*  typeId          = nullptr; // 0 = Pink, 1 = Tabby
-    u8*  exprId          = nullptr; // 0 = Happy, 1 = Elated, 2 = Blink
     u32  count           = 0;
 
     [[nodiscard]] bool init(ArenaAllocator& permArena);
@@ -146,7 +156,7 @@ struct SlimeWorldSoA {
     void spawn(
         f32 x, f32 y, f32 z,
         f32 vx, f32 vy, f32 vz,
-        f32 r, u8 type, f32 initialSquash = 0.0f, f32 vacCd = 0.0f
+        f32 r, u8 type, f32 vacCd = 0.0f
     ) noexcept;
     void removeSwap(u32 idx) noexcept;
 };
@@ -166,12 +176,13 @@ public:
     // Steps all slimes in O(N) using AVX2 SIMD integration, HeightGrid ground bounce,
     // L1-cache contiguous 2D-row Spatial Grid + multithreaded Jacobi collisions, and Vacpack forces.
     void step(
-        SlimeWorldSoA&    world,
-        ArenaAllocator&   scratchArena,
-        const HeightGrid& ground,
-        PlayerController& player,
-        f32               dt,
-        const glm::vec3&  courtyardCenter
+        SlimeWorldSoA&      world,
+        ArenaAllocator&     scratchArena,
+        const HeightGrid&   ground,
+        PlayerController&   player,
+        f32                 dt,
+        const glm::vec3&    courtyardCenter,
+        const PhysicsWorld* physics = nullptr
     );
 
 private:

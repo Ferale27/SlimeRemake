@@ -10,6 +10,7 @@ namespace slime {
 
 enum class BlendMode {
     Opaque,
+    AlphaBlend,
     PremultipliedAlpha,
     Additive,
 };

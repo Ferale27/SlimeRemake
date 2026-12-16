@@ -113,11 +113,7 @@ def mat_to_col_major_list(m: np.ndarray) -> list[float]:
     return [round(float(m[r, c]), 6) for c in range(4) for r in range(4)]
 
 
-def extract_material_entry(
-    mat_obj: Any,
-    textures_dir: Path,
-    textures_registry: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
+def _read_material_raw(mat_obj: Any) -> dict[str, Any]:
     shader_name = ""
     try:
         if mat_obj.m_Shader and mat_obj.m_Shader.path_id != 0:
@@ -127,6 +123,14 @@ def extract_material_entry(
     except Exception:
         pass
 
+    kw_raw = getattr(mat_obj, "m_ShaderKeywords", "")
+    if isinstance(kw_raw, (list, tuple)):
+        keywords = set(kw_raw)
+    elif isinstance(kw_raw, str):
+        keywords = set(kw_raw.split())
+    else:
+        keywords = set()
+
     sp = mat_obj.m_SavedProperties
     colors: dict[str, list[float]] = {}
     for k, v in sp.m_Colors:
@@ -134,58 +138,71 @@ def extract_material_entry(
 
     floats: dict[str, float] = {k: round(float(v), 5) for k, v in sp.m_Floats}
 
-    texs: dict[str, Any] = {}
+    raw_texs: dict[str, dict[str, Any]] = {}
     for k, tv in sp.m_TexEnvs:
         if tv.m_Texture and tv.m_Texture.path_id != 0:
             try:
                 td = tv.m_Texture.read()
                 if td.object_reader.type.name != "Texture2D":
                     continue
-                info = export_texture_png(td, textures_dir, k, textures_registry)
-                texs[k] = {
-                    "file": info["file"],
+                raw_texs[k] = {
+                    "tex_obj": td,
                     "scale": [round(float(tv.m_Scale.x), 5), round(float(tv.m_Scale.y), 5)],
+                    "offset": [round(float(tv.m_Offset.x), 5), round(float(tv.m_Offset.y), 5)],
                 }
             except Exception:
                 pass
+
+    return {
+        "name": mat_obj.m_Name or "UnnamedMat",
+        "shader": shader_name,
+        "keywords": keywords,
+        "colors": colors,
+        "floats": floats,
+        "raw_texs": raw_texs,
+    }
+
+
+def extract_material_entry(
+    raw_mat: dict[str, Any],
+    textures_dir: Path,
+    textures_registry: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    shader_name: str = raw_mat["shader"]
+    keywords: set[str] = raw_mat["keywords"]
+    colors: dict[str, list[float]] = raw_mat["colors"]
+    floats: dict[str, float] = raw_mat["floats"]
+    raw_texs: dict[str, dict[str, Any]] = raw_mat["raw_texs"]
+
+    def export_slot(slot_name: str | None) -> tuple[str, list[float], list[float]]:
+        if not slot_name or slot_name not in raw_texs:
+            return "", [1.0, 1.0], [0.0, 0.0]
+        entry = raw_texs[slot_name]
+        info = export_texture_png(entry["tex_obj"], textures_dir, slot_name, textures_registry)
+        return info["file"], entry["scale"], entry["offset"]
+
+    def first_present(*names: str) -> str | None:
+        for n in names:
+            if n in raw_texs:
+                return n
+        return None
 
     low_sh = shader_name.lower()
     is_triplanar = "triplanar" in low_sh
     is_topper_only = "topper only" in low_sh
     is_recolor = shader_name.startswith("SR/Actor/Recolor")
     is_window = "ranchwindow" in low_sh
+    is_leaves = "leaves" in low_sh
+    is_vac_glass = "vac (glass)" in low_sh
+    is_glass = is_vac_glass or (shader_name == "Standard" and "_ALPHABLEND_ON" in keywords)
+    is_lucky_cat = "matcap stripe" in low_sh
+    is_shimmer = "shimmer body" in low_sh
     use_mesh_uvs = floats.get("_UseMeshUVs", 0.0) > 0.5
 
-    # Pick main albedo / topper / detail / noise slots cleanly across Unity shader types
-    primary_slot = (
-        texs.get("_PrimaryTex")
-        or texs.get("_MainTex")
-        or texs.get("_Albedo")
-        or texs.get("_PrimaryLowerTex")
-        or texs.get("_MatCap")
-        or texs.get("_ColorRamp")
-    )
-    detail_slot = texs.get("_DetailTex") or texs.get("_BumpMap")
-    topper_main = texs.get("_Topper_MainTex")
-    topper_detail = texs.get("_TopperDetailTex")
-    noise_slot = texs.get("_DetailNoiseMask")
-    depth_slot = texs.get("_TopperDepth") or texs.get("_Depth")
-
-    # SR/Actor/Recolor x8 & SR/RanchWindow textures
-    color_mask_slot = texs.get("_ColorMask")
-    ao_slot = texs.get("_AmbientOcclusion")
-    override_slot = texs.get("_Override")
-    paint_slot = texs.get("_PaintStrokes")
-    normal_slot = texs.get("_Normal")
-    glow_ramp_slot = texs.get("_GlowRamp")
-    win_interior_slot = texs.get("_Interior")
-    win_edges_slot = texs.get("_InteriorShadow")
-    win_matcap_slot = texs.get("_MatCap")
-    win_furniture_slot = texs.get("_IneriorFurniture") or texs.get("_InteriorFurniture")
-    win_depth_slot = texs.get("_InteriorDepth")
-
+    # SR/Paintlight/Leaves is opaque world-space triplanar (A=255 everywhere in DXBC);
+    # only actual alpha-test shaders (GrassUV / AlphaTest / Cutout) use alpha_cutoff.
     alpha_cutoff = 0.0
-    if any(k in low_sh for k in ("leaves", "grassuv", "alphatest", "cutout")):
+    if not is_leaves and any(k in low_sh for k in ("grassuv", "alphatest", "cutout")):
         alpha_cutoff = floats.get("_Cutoff", 0.45)
         if alpha_cutoff <= 0.0:
             alpha_cutoff = 0.45
@@ -200,40 +217,87 @@ def extract_material_entry(
             recolor_dark.append(c0)
             recolor_lit.append(c1)
 
-    topper_cov = floats.get("_TopperCoverage", 0.75 if topper_main else 0.0)
-    has_topper = bool(topper_main) and (is_topper_only or topper_cov > 0.001)
+    has_topper_tex = "_Topper_MainTex" in raw_texs
+    topper_cov = floats.get("_TopperCoverage", 0.75 if has_topper_tex else 0.0)
+    has_topper = has_topper_tex and (is_topper_only or topper_cov > 0.001)
+
+    p_tex, p_scale, p_offset = "", [1.0, 1.0], [0.0, 0.0]
+    d_tex, d_scale, _ = "", [0.2, 0.2], [0.0, 0.0]
+    tm_tex, tm_scale, _ = "", [0.25, 0.25], [0.0, 0.0]
+    td_tex, td_scale, td_offset = "", [0.2, 0.2], [0.0, 0.0]
+    noise_tex, noise_scale, _ = "", [0.2, 0.2], [0.0, 0.0]
+    depth_tex, depth_scale, _ = "", [0.25, 0.25], [0.0, 0.0]
+    topper_depth_tex, topper_depth_scale = "", [0.25, 0.25]
+    ao_tex, ao_scale, _ = "", [1.0, 1.0], [0.0, 0.0]
+    override_tex = ""
 
     if is_recolor:
-        p_tex = color_mask_slot["file"] if color_mask_slot else ""
-        d_tex = normal_slot["file"] if normal_slot else ""
-        tm_tex = paint_slot["file"] if paint_slot else ""
-        td_tex = glow_ramp_slot["file"] if glow_ramp_slot else ""
-        tm_scale = paint_slot["scale"] if paint_slot else [0.12, 0.12]
-        td_scale = normal_slot["scale"] if normal_slot else [0.25, 0.25]
+        p_tex, p_scale, _ = export_slot("_ColorMask")
+        d_tex, d_scale, _ = export_slot("_Normal")
+        tm_tex, tm_scale, _ = export_slot("_PaintStrokes")
+        td_tex, _, _ = export_slot("_GlowRamp")
+        ao_tex, _, _ = export_slot("_AmbientOcclusion")
+        override_tex, _, _ = export_slot("_Override")
+        if not tm_tex:
+            tm_scale = [0.12, 0.12]
+        # Store _Normal scale in topper_detail_scale for existing RanchWorld.cpp packing
+        td_scale = d_scale if d_tex else [0.25, 0.25]
     elif is_window:
-        p_tex = win_interior_slot["file"] if win_interior_slot else ""
-        d_tex = win_edges_slot["file"] if win_edges_slot else ""
-        tm_tex = win_matcap_slot["file"] if win_matcap_slot else ""
-        td_tex = win_furniture_slot["file"] if win_furniture_slot else ""
+        p_tex, p_scale, p_offset = export_slot("_Interior")
+        d_tex, d_scale, _ = export_slot("_InteriorShadow")
+        tm_tex, _, _ = export_slot("_MatCap")
+        td_tex, td_scale, td_offset = export_slot(first_present("_IneriorFurniture", "_InteriorFurniture"))
+        depth_tex, depth_scale, _ = export_slot("_InteriorDepth")
+        ao_tex, ao_scale, _ = export_slot("_Normal")
         tm_scale = [1.0, 1.0]
-        td_scale = [1.0, 1.0]
-        if win_depth_slot:
-            depth_slot = win_depth_slot
+    elif is_leaves:
+        p_tex, p_scale, _ = export_slot("_PrimaryTex")
+        d_tex, d_scale, _ = export_slot("_DetailTex")
+        tm_tex, tm_scale, _ = export_slot("_CoreTex")
+        noise_tex, noise_scale, _ = export_slot("_DetailNoiseMask")
+        depth_tex, depth_scale, _ = export_slot("_Depth")
+    elif is_glass:
+        if is_vac_glass:
+            p_tex, p_scale, _ = export_slot("_Detail")
+            d_tex, d_scale, _ = export_slot("_Normal")
+            tm_tex, tm_scale, _ = export_slot("_MainTex")
+        else:
+            p_tex, p_scale, _ = export_slot("_MainTex")
+            d_tex, d_scale, _ = export_slot("_EmissionMap")
+    elif is_lucky_cat:
+        p_tex, p_scale, _ = export_slot("_StripeTexture")
+        tm_tex, tm_scale, _ = export_slot("_CubemapOverride")
+        base_color = colors.get("_TopColor", [1.0, 0.8415, 0.2279, 1.0])
+    elif is_shimmer:
+        p_tex, p_scale, _ = export_slot("_Noise")
+        d_tex, d_scale, _ = export_slot("_Sparkles")
+        base_color = [0.65, 0.88, 1.0, 1.0]
     else:
-        p_tex = primary_slot["file"] if primary_slot else ""
-        d_tex = detail_slot["file"] if detail_slot else ""
-        tm_tex = topper_main["file"] if topper_main else ""
-        td_tex = topper_detail["file"] if topper_detail else ""
-        tm_scale = topper_main["scale"] if topper_main else [0.25, 0.25]
-        td_scale = topper_detail["scale"] if topper_detail else [0.2, 0.2]
+        p_slot = first_present("_PrimaryTex", "_MainTex", "_Albedo", "_PrimaryLowerTex", "_MatCap", "_ColorRamp")
+        d_slot = first_present("_DetailTex", "_BumpMap")
+        p_tex, p_scale, _ = export_slot(p_slot)
+        d_tex, d_scale, _ = export_slot(d_slot)
+        if has_topper:
+            tm_tex, tm_scale, _ = export_slot("_Topper_MainTex")
+            td_tex, td_scale, _ = export_slot("_TopperDetailTex")
+        noise_tex, noise_scale, _ = export_slot("_DetailNoiseMask")
+        # Preserve BOTH _Depth (for base rocks/cliffs/wood) AND _TopperDepth (for upward topper)
+        base_d_slot = first_present("_Depth", "_TopperDepth")
+        depth_tex, depth_scale, _ = export_slot(base_d_slot)
+        if has_topper and "_TopperDepth" in raw_texs:
+            topper_depth_tex, topper_depth_scale, _ = export_slot("_TopperDepth")
 
     return {
-        "name": mat_obj.m_Name or "UnnamedMat",
+        "name": raw_mat["name"],
         "shader": shader_name,
         "is_triplanar": is_triplanar,
         "is_topper_only": is_topper_only,
         "is_recolor": is_recolor,
         "is_window": is_window,
+        "is_leaves": is_leaves,
+        "is_glass": is_glass,
+        "is_vac_glass": is_vac_glass,
+        "is_special_prop": is_lucky_cat or is_shimmer,
         "use_mesh_uvs": use_mesh_uvs,
         "has_topper": has_topper,
         "alpha_cutoff": alpha_cutoff,
@@ -242,36 +306,48 @@ def extract_material_entry(
         "ramp_lower": colors.get("_SeaLevelRampLower", [0.3098, 0.4078, 0.3922, 1.0]),
         "topper_coverage": topper_cov,
         "topper_depth_strength": floats.get("_TopperDepthStrength", 0.5),
+        "top_or_bottom": floats.get("_ToporBottom", 0.0),
+        "gloss": floats.get("_Gloss", 0.0),
+        "furniture_spread": floats.get("_FurnitureSpread", 0.333),
         "primary_tex": p_tex,
-        "primary_scale": primary_slot["scale"] if primary_slot else [1.0, 1.0],
+        "primary_scale": p_scale,
+        "primary_offset": p_offset,
         "detail_tex": d_tex,
-        "detail_scale": detail_slot["scale"] if detail_slot else [0.2, 0.2],
+        "detail_scale": d_scale,
         "topper_main_tex": tm_tex,
         "topper_main_scale": tm_scale,
         "topper_detail_tex": td_tex,
         "topper_detail_scale": td_scale,
-        "noise_tex": noise_slot["file"] if noise_slot else "",
-        "noise_scale": noise_slot["scale"] if noise_slot else [0.2, 0.2],
-        "depth_tex": depth_slot["file"] if depth_slot else "",
-        "depth_scale": depth_slot["scale"] if depth_slot else [0.25, 0.25],
-        "ao_tex": ao_slot["file"] if ao_slot else "",
-        "override_tex": override_slot["file"] if override_slot else "",
+        "topper_detail_offset": td_offset,
+        "noise_tex": noise_tex,
+        "noise_scale": noise_scale,
+        "depth_tex": depth_tex,
+        "depth_scale": depth_scale,
+        "topper_depth_tex": topper_depth_tex,
+        "topper_depth_scale": topper_depth_scale,
+        "ao_tex": ao_tex,
+        "ao_scale": ao_scale,
+        "override_tex": override_tex,
         "ao_uv1": floats.get("_AOUV1", 0.0) > 0.5,
         "override_uv1": floats.get("_OverrideUV1", 0.0) > 0.5,
+        "nrm_triplanar": floats.get("_NRMTriplanar", 1.0) > 0.5,
+        "nrm_uv1": floats.get("_NRMUV1", 0.0) > 0.5,
+        "rim_strength": floats.get("_RimStrength", 0.5),
         "recolor_dark": recolor_dark,
         "recolor_lit": recolor_lit,
     }
 
 
-def should_skip_renderer(go_name: str, mat_entry: dict[str, Any]) -> bool:
+def should_skip_renderer(go_name: str, raw_mat: dict[str, Any]) -> bool:
     gn = go_name.lower()
-    mn = mat_entry["name"].lower()
-    sh = mat_entry["shader"].lower()
+    mn = raw_mat["name"].lower()
+    sh = raw_mat["shader"].lower()
     if any(k in gn or k in mn for k in SKIP_NAME_KEYWORDS):
         return True
     if any(k in sh for k in SKIP_SHADER_KEYWORDS):
         return True
-    if mat_entry["base_color"][3] < 0.08:
+    base_col = raw_mat["colors"].get("_Color", [1.0, 1.0, 1.0, 1.0])
+    if base_col[3] < 0.08:
         return True
     return False
 
@@ -298,7 +374,38 @@ def build_heightgrid(
     cell_dx = (max_x - min_x) / (res - 1)
     cell_dz = (max_z - min_z) / (res - 1)
 
-    # 1. Rasterize triangles with upward normal (ny > 0.5)
+    # 1. Rasterize wide flat floor BoxColliders first (proper OBB XZ projection; excludes tall walls/corral barriers/roofs!)
+    for center, half_ext, rot_q in boxes:
+        qx, qy, qz, qw = [float(v) for v in rot_q]
+        cx, cy, cz = [float(v) for v in center]
+        hx, hy, hz = [float(v) for v in half_ext]
+        up_y = 1.0 - 2.0 * (qx * qx + qz * qz)
+        top_y = cy + hy * up_y
+        # Only true walkable floor slabs (wide in both XZ >= 1.2m, level, top <= 2.2m)
+        if up_y < 0.88 or min(hx, hz) < 1.2 or top_y > 2.2:
+            continue
+        ax_x = 1.0 - 2.0 * (qy * qy + qz * qz)
+        ax_z = 2.0 * (qx * qz - qw * qy)
+        az_x = 2.0 * (qx * qz + qw * qy)
+        az_z = 1.0 - 2.0 * (qx * qx + qy * qy)
+        ext_x = abs(ax_x) * hx + abs(az_x) * hz
+        ext_z = abs(ax_z) * hx + abs(az_z) * hz
+        ix0 = max(0, int(math.floor((cx - ext_x - min_x) / cell_dx)))
+        ix1 = min(res - 1, int(math.ceil((cx + ext_x - min_x) / cell_dx)))
+        iz0 = max(0, int(math.floor((cz - ext_z - min_z) / cell_dz)))
+        iz1 = min(res - 1, int(math.ceil((cz + ext_z - min_z) / cell_dz)))
+        for iz in range(iz0, iz1 + 1):
+            dz = (min_z + iz * cell_dz) - cz
+            for ix in range(ix0, ix1 + 1):
+                dx = (min_x + ix * cell_dx) - cx
+                lx = dx * ax_x + dz * ax_z
+                lz = dx * az_x + dz * az_z
+                if abs(lx) <= hx and abs(lz) <= hz:
+                    if top_y > heights[iz, ix]:
+                        heights[iz, ix] = top_y
+                        normals[iz, ix] = (0.0, 1.0, 0.0)
+
+    # 2. Rasterize walkable ground MeshCollider triangles (ny > 0.65, y <= 2.4m to reject roofs/archways/overhangs)
     v0 = verts[tris[:, 0]]
     v1 = verts[tris[:, 1]]
     v2 = verts[tris[:, 2]]
@@ -307,7 +414,7 @@ def build_heightgrid(
     valid = fl > 1e-6
     fn[valid] /= fl[valid, None]
 
-    up_idx = np.where(valid & (fn[:, 1] > 0.50))[0]
+    up_idx = np.where(valid & (fn[:, 1] > 0.65))[0]
     for ti in up_idx:
         p0, p1, p2 = v0[ti], v1[ti], v2[ti]
         n = fn[ti]
@@ -317,8 +424,8 @@ def build_heightgrid(
         tz_max = max(p0[2], p1[2], p2[2])
         if tx_max < min_x or tx_min > max_x or tz_max < min_z or tz_min > max_z:
             continue
-        # Reject super-high roof overhangs (> 12m above courtyard)
-        if min(p0[1], p1[1], p2[1]) > 10.0:
+        # Reject roofs, archways, overhangs, and tall walls (> 2.4m above courtyard)
+        if min(p0[1], p1[1], p2[1]) > 2.4 or max(p0[1], p1[1], p2[1]) > 2.8:
             continue
 
         ix0 = max(0, int(math.floor((tx_min - min_x) / cell_dx)))
@@ -341,37 +448,9 @@ def build_heightgrid(
                 w2 = 1.0 - w0 - w1
                 if w0 >= -0.02 and w1 >= -0.02 and w2 >= -0.02:
                     y = float(w0 * p0[1] + w1 * p1[1] + w2 * p2[1])
-                    if y < 10.0 and y > heights[iz, ix]:
+                    if y <= 2.4 and y > heights[iz, ix]:
                         heights[iz, ix] = y
                         normals[iz, ix] = n
-
-    # 2. Include flat BoxCollider tops (e.g., areaPlane01 courtyard floor slabs!)
-    for center, half_ext, rot_q in boxes:
-        # Compute local axes from quaternion (x,y,z,w)
-        qx, qy, qz, qw = rot_q
-        up_vec = np.array([
-            2.0 * (qx * qy - qw * qz),
-            1.0 - 2.0 * (qx * qx + qz * qz),
-            2.0 * (qy * qz + qw * qx),
-        ], dtype=np.float64)
-        if up_vec[1] < 0.85 or center[1] + half_ext[1] > 8.0:
-            continue
-        top_y = float(center[1] + half_ext[1] * up_vec[1])
-        # Conservative XZ footprint for nearly-axis-aligned floor slabs
-        rx = float(abs(half_ext[0]) + abs(half_ext[2])) * 0.85
-        ix0 = max(0, int(math.floor((center[0] - half_ext[0] - min_x) / cell_dx)))
-        ix1 = min(res - 1, int(math.ceil((center[0] + half_ext[0] - min_x) / cell_dx)))
-        iz0 = max(0, int(math.floor((center[2] - half_ext[2] - min_z) / cell_dz)))
-        iz1 = min(res - 1, int(math.ceil((center[2] + half_ext[2] - min_z) / cell_dz)))
-        if ix1 < ix0 or iz1 < iz0:
-            continue
-        # Only fill if box is reasonably level (areaPlane slabs)
-        if abs(qx) < 0.15 and abs(qz) < 0.15:
-            for iz in range(iz0, iz1 + 1):
-                for ix in range(ix0, ix1 + 1):
-                    if top_y > heights[iz, ix]:
-                        heights[iz, ix] = top_y
-                        normals[iz, ix] = (0.0, 1.0, 0.0)
 
     # 3. Nearest-neighbor fill for any uncovered cells (BFS / iterative dilation)
     valid_mask = heights > -1e8
@@ -399,6 +478,16 @@ def build_heightgrid(
                     valid_mask[take] = True
             heights = new_h
             normals = new_n
+
+    # 4. Recompute smooth finite-difference terrain normals directly from heightgrid
+    gh_z, gh_x = np.gradient(heights, cell_dz, cell_dx)
+    nx_g = -gh_x
+    ny_g = np.ones_like(heights, dtype=np.float32)
+    nz_g = -gh_z
+    nl = np.sqrt(nx_g * nx_g + ny_g * ny_g + nz_g * nz_g)
+    normals[:, :, 0] = nx_g / nl
+    normals[:, :, 1] = ny_g / nl
+    normals[:, :, 2] = nz_g / nl
 
     # Write binary heightgrid.bin: magic(4s='HGRD'), res(I), minX, maxX, minZ, maxZ(4f), heights(res*res*f), normals(res*res*3f)
     hdr = struct.pack("<4sI4f", b"HGRD", res, min_x, max_x, min_z, max_z)
@@ -445,6 +534,7 @@ def main() -> int:
     mesh_list: list[str] = []
     mesh_submesh_counts: list[int] = []
 
+    raw_mat_cache: dict[tuple[str, int], dict[str, Any]] = {}
     mat_cache: dict[tuple[str, int], int] = {}
     mat_list: list[dict[str, Any]] = []
     textures_registry: dict[str, dict[str, Any]] = {}
@@ -484,7 +574,7 @@ def main() -> int:
         mesh_submesh_counts.append(meta["submesh_count"])
         return idx
 
-    def get_cooked_mat_idx(mat_ptr: Any) -> int | None:
+    def get_cooked_mat_idx(go_name: str, mat_ptr: Any) -> int | None:
         if not mat_ptr or mat_ptr.path_id == 0:
             return None
         try:
@@ -493,9 +583,14 @@ def main() -> int:
             return None
         bank = mat_obj.object_reader.assets_file.name
         key = (bank, mat_obj.object_reader.path_id)
+        if key not in raw_mat_cache:
+            raw_mat_cache[key] = _read_material_raw(mat_obj)
+        raw_mat = raw_mat_cache[key]
+        if should_skip_renderer(go_name, raw_mat):
+            return -1
         if key in mat_cache:
             return mat_cache[key]
-        entry = extract_material_entry(mat_obj, textures_dir, textures_registry)
+        entry = extract_material_entry(raw_mat, textures_dir, textures_registry)
         idx = len(mat_list)
         mat_cache[key] = idx
         mat_list.append(entry)
@@ -650,10 +745,10 @@ def main() -> int:
                         if sm_idx >= mesh_submesh_counts[mesh_idx]:
                             continue
                         mp = mat_ptrs[min(local_i, len(mat_ptrs) - 1)] if mat_ptrs else None
-                        mat_idx = get_cooked_mat_idx(mp)
+                        mat_idx = get_cooked_mat_idx(go.m_Name, mp)
                         if mat_idx is None:
                             continue
-                        if should_skip_renderer(go.m_Name, mat_list[mat_idx]):
+                        if mat_idx < 0:
                             skipped_renderers += 1
                             continue
                         instances.append({
@@ -705,11 +800,19 @@ def main() -> int:
     }
     (OUT_ROOT / "ranch_instances.json").write_text(json.dumps(instances_doc), encoding="utf-8")
 
+    # Remove any stale/orphan PNGs in textures_dir that are no longer referenced by active materials
+    expected_pngs = {f"{safe}.png" for safe in textures_registry}
+    removed_orphans = 0
+    for png_path in textures_dir.glob("*.png"):
+        if png_path.name not in expected_pngs:
+            png_path.unlink(missing_ok=True)
+            removed_orphans += 1
+
     print(
         f"\nRanch extraction COMPLETE:\n"
         f"  Unique meshes   : {len(mesh_list)}\n"
         f"  Unique materials: {len(mat_list)}\n"
-        f"  Unique textures : {len(textures_registry)}\n"
+        f"  Unique textures : {len(textures_registry)} (removed {removed_orphans} orphan PNGs)\n"
         f"  Draw instances  : {len(instances)} (skipped FX/glass/proxy={skipped_renderers}, negDet={skipped_neg_det})\n"
         f"  Static colliders: {len(all_col_verts)} verts, {len(all_col_tris)} tris, {len(col_boxes)} boxes\n"
         f"  Spawn point (VK): {spawn_pt}"

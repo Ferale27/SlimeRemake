@@ -2,6 +2,8 @@
 
 #include "core/Log.hpp"
 #include "gameplay/PlayerController.hpp"
+#include "physics/PhysicsWorld.hpp"
+#include "platform/Window.hpp"
 #include "sim/SlimeECS.hpp"
 
 #include <cmath>
@@ -130,6 +132,102 @@ namespace slime {
         }
         const f32 movedForward = startZ - world.posZ[0];
         checkNear("SlimeRandomMove Mode.SCOOT Forward Locomotion (>0.5m in 2s)", movedForward > 0.5f ? 1.0f : 0.0f, 1.0f, 1e-5f);
+
+        // Test 7: 250 slimes over real Ranch HeightGrid for 10s (no wall teleports, no sky rockets, no floating!)
+        HeightGrid ranchGrid;
+        if (ranchGrid.load("assets_cooked/ranch_home/heightgrid.bin")) {
+            world.clear();
+            u32 rng = 0x51A9E123u;
+            auto r01 = [&]() -> f32 {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                return static_cast<f32>(rng & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+            };
+            while (world.count < 250u) {
+                const f32 a = r01() * 6.2831853f;
+                const f32 d = 2.6f + std::sqrt(r01()) * 17.5f;
+                const f32 x = std::cos(a) * d;
+                const f32 z = std::sin(a) * d;
+                const f32 gy = ranchGrid.sampleHeightOnly(x, z);
+                if (gy > 0.85f) continue;
+                world.spawn(x, gy + 0.15f + r01() * 1.1f, z, (r01() - 0.5f) * 2.2f, 0.0f, (r01() - 0.5f) * 2.2f, 0.48f, 0u);
+            }
+            f32 maxStepDy = 0.0f;
+            f32 maxAbove  = 0.0f;
+            f32 maxVy     = 0.0f;
+            for (int step = 0; step < 600; ++step) {
+                solver.step(world, scratch, ranchGrid, dummyPlayer, 1.0f / 60.0f, glm::vec3(0.0f));
+                for (u32 i = 0; i < world.count; ++i) {
+                    const f32 dy = world.posY[i] - world.prevPosY[i];
+                    if (dy > maxStepDy) maxStepDy = dy;
+                    const f32 above = world.posY[i] - ranchGrid.sampleHeightOnly(world.posX[i], world.posZ[i]);
+                    if (above > maxAbove) maxAbove = above;
+                    if (world.velY[i] > maxVy) maxVy = world.velY[i];
+                }
+            }
+            log::info("  [INFO] 250-Slime 10s Ranch Trajectory Audit: maxStepDy={:.3f}m, maxAboveGround={:.3f}m, maxVy={:.3f}m/s",
+                      maxStepDy, maxAbove, maxVy);
+            checkNear("Slime Anti-Teleport (maxStepDy < 0.35m)",     maxStepDy < 0.35f ? 1.0f : 0.0f, 1.0f, 1e-5f);
+            checkNear("Slime Anti-SkyRocket (maxAbove < 3.5m)",      maxAbove  < 3.50f ? 1.0f : 0.0f, 1.0f, 1e-5f);
+            checkNear("Slime Natural Jump Velocity (maxVy < 8.5m/s)", maxVy    < 8.50f ? 1.0f : 0.0f, 1.0f, 1e-5f);
+        }
+
+        // Test 8: 1:1 WeaponVacuum Suction (VacJoint), Consume Scale-Down, Expel Speed & SoftExplosionForce
+        {
+            PhysicsWorld emptyPhys;
+            PlayerController vacPlayer;
+            vacPlayer.init({0.0f, 0.0f, 0.0f});
+
+            const u32 ammoBefore = vacPlayer.ammoSlots()[0].count;
+            const glm::vec3 noz  = vacPlayer.vacNozzlePosition();
+            const glm::vec3 fwd  = vacPlayer.forwardDir();
+
+            world.clear();
+            const glm::vec3 targetCenter = noz + fwd * 6.0f;
+            world.spawn(targetCenter.x, targetCenter.y - 0.5f, targetCenter.z, 0.0f, 0.0f, 0.0f, 0.5f, 0u);
+            world.moveMode[0]        = 0u;
+            world.modeChangeTimer[0] = 100.0f;
+
+            FrameInput vacIn{};
+            vacIn.rightMouseDown = true;
+            bool sawCaptive = false;
+            bool sawConsuming = false;
+            for (int step = 0; step < 240 && world.count > 0; ++step) {
+                vacPlayer.update(vacIn, emptyPhys, 1.0f / 60.0f, false);
+                solver.step(world, scratch, flatGround, vacPlayer, 1.0f / 60.0f, glm::vec3(0.0f));
+                if (world.count > 0) {
+                    if (world.vacState[0] == 1u) sawCaptive = true;
+                    if (world.vacState[0] == 2u) sawConsuming = true;
+                }
+            }
+            checkNear("WeaponVacuum VacJoint Captive State Activated",    sawCaptive ? 1.0f : 0.0f, 1.0f, 1e-5f);
+            checkNear("WeaponVacuum Consume Scale-Down State Activated",  sawConsuming ? 1.0f : 0.0f, 1.0f, 1e-5f);
+            checkNear("WeaponVacuum Slime Consumed into Ammo Slot",       (world.count == 0 && vacPlayer.ammoSlots()[0].count == ammoBefore + 1u) ? 1.0f : 0.0f, 1.0f, 1e-5f);
+
+            // Expel speed (25 m/s exact) + 0.1s scale pop-out (0.2 -> 1.0)
+            FrameInput shootIn{};
+            shootIn.leftMouseDown = true;
+            vacPlayer.update(shootIn, emptyPhys, 1.0f / 60.0f, false);
+            solver.step(world, scratch, flatGround, vacPlayer, 0.001f, glm::vec3(0.0f));
+            f32 expelSpeed = 0.0f;
+            f32 startScale = 0.0f;
+            if (world.count == 1u) {
+                expelSpeed = std::sqrt(world.velX[0]*world.velX[0] + world.velY[0]*world.velY[0] + world.velZ[0]*world.velZ[0]);
+                startScale = world.scaleAnim[0];
+            }
+            checkNear("WeaponVacuum Expel Speed (30.0 m/s)", expelSpeed, PlayerConstants::VAC_EJECT_SPEED, 0.25f);
+            checkNear("WeaponVacuum Expel Start Scale (~0.2)", startScale, PlayerConstants::VAC_SHOOT_SCALE_FACTOR, 0.05f);
+
+            // AirBurst PhysicsUtil::SoftExplosionForce (d=10m -> falloff=0.5 -> dv = 1200*0.025*0.25 = 7.5 m/s)
+            world.clear();
+            const glm::vec3 burstTgt = vacPlayer.vacNozzlePosition() + vacPlayer.forwardDir() * 10.0f;
+            world.spawn(burstTgt.x, burstTgt.y - 0.5f, burstTgt.z, 0.0f, 0.0f, 0.0f, 0.5f, 0u);
+            FrameInput burstIn{};
+            burstIn.pressedE = true;
+            vacPlayer.update(burstIn, emptyPhys, 1.0f / 60.0f, false);
+            solver.step(world, scratch, flatGround, vacPlayer, 0.001f, glm::vec3(0.0f));
+            const f32 burstSpeed = std::sqrt(world.velX[0]*world.velX[0] + world.velY[0]*world.velY[0] + world.velZ[0]*world.velZ[0]);
+            checkNear("WeaponVacuum AirBurst SoftExplosionForce (7.5 m/s at 10m)", burstSpeed, 7.5f, 0.15f);
+        }
 
         perm.shutdown();
         scratch.shutdown();

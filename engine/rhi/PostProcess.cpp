@@ -76,23 +76,9 @@ void transitionImg(
     VkPipelineStageFlags2 dstStage,
     VkAccessFlags2        dstAccess
 ) {
-    VkImageMemoryBarrier2 b{};
-    b.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    b.srcStageMask                    = srcStage;
-    b.srcAccessMask                   = srcAccess;
-    b.dstStageMask                    = dstStage;
-    b.dstAccessMask                   = dstAccess;
-    b.oldLayout                       = oldLayout;
-    b.newLayout                       = newLayout;
-    b.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    b.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    b.image                           = image;
-    b.subresourceRange.aspectMask     = aspect;
-    b.subresourceRange.baseMipLevel   = 0;
-    b.subresourceRange.levelCount     = 1;
-    b.subresourceRange.baseArrayLayer = 0;
-    b.subresourceRange.layerCount     = 1;
-
+    VkImageMemoryBarrier2 b = makeImageBarrier(
+        image, aspect, oldLayout, newLayout, srcStage, srcAccess, dstStage, dstAccess
+    );
     VkDependencyInfo dep{};
     dep.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     dep.imageMemoryBarrierCount = 1;
@@ -116,7 +102,20 @@ bool PostProcess::init(
 ) {
     VkDevice device = vk.device();
 
-    // 1. Linear Clamp Sampler
+    // 0. Select B10G11R11_UFLOAT_PACK32 (4 B/px, 50% less HDR+Bloom bandwidth) if supported, else RGBA16F
+    {
+        VkFormatProperties fmtProps{};
+        vkGetPhysicalDeviceFormatProperties(vk.physicalDevice(), HDR_FORMAT_PREFERRED, &fmtProps);
+        constexpr VkFormatFeatureFlags reqFeats =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        m_hdrFormat = ((fmtProps.optimalTilingFeatures & reqFeats) == reqFeats)
+            ? HDR_FORMAT_PREFERRED
+            : HDR_FORMAT_FALLBACK;
+    }
+
+    // 1. Linear Clamp Sampler (HDR/Bloom/AO upsample) + Nearest Clamp Sampler (D32F depth in GTAO/Blur -> zero silhouette halos!)
     VkSamplerCreateInfo sampInfo{};
     sampInfo.sType        = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     sampInfo.magFilter    = VK_FILTER_LINEAR;
@@ -126,7 +125,15 @@ bool PostProcess::init(
     sampInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(device, &sampInfo, nullptr, &m_linearClamp) != VK_SUCCESS) {
-        log::error("PostProcess: vkCreateSampler failed");
+        log::error("PostProcess: vkCreateSampler(linear) failed");
+        return false;
+    }
+
+    sampInfo.magFilter = VK_FILTER_NEAREST;
+    sampInfo.minFilter = VK_FILTER_NEAREST;
+    if (vkCreateSampler(device, &sampInfo, nullptr, &m_nearestClamp) != VK_SUCCESS) {
+        log::error("PostProcess: vkCreateSampler(nearest) failed");
+        shutdown(vk);
         return false;
     }
 
@@ -233,10 +240,10 @@ bool PostProcess::init(
 
     if (!makePostPipe(shadersDir / "post_gtao.frag.hlsl.spv",            m_pipeLayout1Tex, AO_FORMAT,          BlendMode::Opaque,   VK_FORMAT_UNDEFINED, m_gtaoPipeline) ||
         !makePostPipe(shadersDir / "post_gtao_blur.frag.hlsl.spv",       m_pipeLayout2Tex, AO_FORMAT,          BlendMode::Opaque,   VK_FORMAT_UNDEFINED, m_gtaoBlurPipeline) ||
-        !makePostPipe(shadersDir / "post_bloom_prefilter.frag.hlsl.spv", m_pipeLayout1Tex, HDR_FORMAT,         BlendMode::Opaque,   VK_FORMAT_UNDEFINED, m_bloomPrefilterPipeline) ||
-        !makePostPipe(shadersDir / "post_bloom_down.frag.hlsl.spv",      m_pipeLayout1Tex, HDR_FORMAT,         BlendMode::Opaque,   VK_FORMAT_UNDEFINED, m_bloomDownPipeline) ||
-        !makePostPipe(shadersDir / "post_bloom_up.frag.hlsl.spv",        m_pipeLayout1Tex, HDR_FORMAT,         BlendMode::Additive, VK_FORMAT_UNDEFINED, m_bloomUpPipeline) ||
-        !makePostPipe(shadersDir / "post_composite.frag.hlsl.spv",       m_pipeLayout3Tex, vk.swapchainFormat(), BlendMode::Opaque, vk.depthFormat(),    m_compositePipeline)) {
+        !makePostPipe(shadersDir / "post_bloom_prefilter.frag.hlsl.spv", m_pipeLayout1Tex, m_hdrFormat,        BlendMode::Opaque,   VK_FORMAT_UNDEFINED, m_bloomPrefilterPipeline) ||
+        !makePostPipe(shadersDir / "post_bloom_down.frag.hlsl.spv",      m_pipeLayout1Tex, m_hdrFormat,        BlendMode::Opaque,   VK_FORMAT_UNDEFINED, m_bloomDownPipeline) ||
+        !makePostPipe(shadersDir / "post_bloom_up.frag.hlsl.spv",        m_pipeLayout1Tex, m_hdrFormat,        BlendMode::Additive, VK_FORMAT_UNDEFINED, m_bloomUpPipeline) ||
+        !makePostPipe(shadersDir / "post_composite.frag.hlsl.spv",       m_pipeLayout3Tex, vk.swapchainFormat(), BlendMode::Opaque, VK_FORMAT_UNDEFINED, m_compositePipeline)) {
         log::error("PostProcess: failed creating post-process pipelines");
         shutdown(vk);
         return false;
@@ -248,7 +255,8 @@ bool PostProcess::init(
         return false;
     }
 
-    log::info("PostProcess ready: HDR RGBA16F + MSAA 4x + Half-Res GTAO + 4-Level Dual-Kawase Bloom ({}x{})",
+    log::info("PostProcess ready: HDR {} + MSAA 4x + Half-Res GTAO (nearest depth) + 4-Level Dual-Kawase Bloom ({}x{})",
+              (m_hdrFormat == HDR_FORMAT_PREFERRED) ? "B10G11R11F" : "RGBA16F",
               m_extent.width, m_extent.height);
     return true;
 }
@@ -274,10 +282,10 @@ bool PostProcess::createRenderTargets(VulkanContext& vk, VkExtent2D extent) {
     m_aoBlur.extent       = {hw, hh};
 
     bool ok =
-        createTargetImage(alloc, device, w, h, HDR_FORMAT, MSAA_SAMPLES,
+        createTargetImage(alloc, device, w, h, m_hdrFormat, MSAA_SAMPLES,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
                           VK_IMAGE_ASPECT_COLOR_BIT, m_msaaColor.image, m_msaaColor.alloc, m_msaaColor.view) &&
-        createTargetImage(alloc, device, w, h, HDR_FORMAT, VK_SAMPLE_COUNT_1_BIT,
+        createTargetImage(alloc, device, w, h, m_hdrFormat, VK_SAMPLE_COUNT_1_BIT,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                           VK_IMAGE_ASPECT_COLOR_BIT, m_hdrResolve.image, m_hdrResolve.alloc, m_hdrResolve.view) &&
         createTargetImage(alloc, device, w, h, DEPTH_FORMAT, MSAA_SAMPLES,
@@ -297,7 +305,7 @@ bool PostProcess::createRenderTargets(VulkanContext& vk, VkExtent2D extent) {
     u32 bh = hh;
     for (u32 i = 0; i < BLOOM_MIPS && ok; ++i) {
         m_bloom[i].extent = {bw, bh};
-        ok = createTargetImage(alloc, device, bw, bh, HDR_FORMAT, VK_SAMPLE_COUNT_1_BIT,
+        ok = createTargetImage(alloc, device, bw, bh, m_hdrFormat, VK_SAMPLE_COUNT_1_BIT,
                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                VK_IMAGE_ASPECT_COLOR_BIT, m_bloom[i].image, m_bloom[i].alloc, m_bloom[i].view);
         bw = std::max(1u, bw / 2u);
@@ -315,28 +323,30 @@ bool PostProcess::createRenderTargets(VulkanContext& vk, VkExtent2D extent) {
 }
 
 void PostProcess::updateDescriptorSets(VkDevice device) {
-    VkDescriptorImageInfo sampInfo{};
-    sampInfo.sampler = m_linearClamp;
+    VkDescriptorImageInfo linearSampInfo{};
+    linearSampInfo.sampler = m_linearClamp;
+    VkDescriptorImageInfo nearestSampInfo{};
+    nearestSampInfo.sampler = m_nearestClamp;
 
-    auto write1 = [&](VkDescriptorSet set, VkImageView v0) {
+    auto write1 = [&](VkDescriptorSet set, VkImageView v0, const VkDescriptorImageInfo& samp) {
         VkDescriptorImageInfo i0{VK_NULL_HANDLE, v0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         std::array<VkWriteDescriptorSet, 2> w{};
         w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &i0, nullptr, nullptr};
-        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &sampInfo, nullptr, nullptr};
+        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &samp, nullptr, nullptr};
         vkUpdateDescriptorSets(device, static_cast<u32>(w.size()), w.data(), 0, nullptr);
     };
 
-    auto write2 = [&](VkDescriptorSet set, VkImageView v0, VkImageView v1) {
+    auto write2 = [&](VkDescriptorSet set, VkImageView v0, VkImageView v1, const VkDescriptorImageInfo& samp) {
         VkDescriptorImageInfo i0{VK_NULL_HANDLE, v0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo i1{VK_NULL_HANDLE, v1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         std::array<VkWriteDescriptorSet, 3> w{};
         w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &i0, nullptr, nullptr};
         w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &i1, nullptr, nullptr};
-        w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &sampInfo, nullptr, nullptr};
+        w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &samp, nullptr, nullptr};
         vkUpdateDescriptorSets(device, static_cast<u32>(w.size()), w.data(), 0, nullptr);
     };
 
-    auto write3 = [&](VkDescriptorSet set, VkImageView v0, VkImageView v1, VkImageView v2) {
+    auto write3 = [&](VkDescriptorSet set, VkImageView v0, VkImageView v1, VkImageView v2, const VkDescriptorImageInfo& samp) {
         VkDescriptorImageInfo i0{VK_NULL_HANDLE, v0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo i1{VK_NULL_HANDLE, v1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo i2{VK_NULL_HANDLE, v2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -344,18 +354,19 @@ void PostProcess::updateDescriptorSets(VkDevice device) {
         w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &i0, nullptr, nullptr};
         w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &i1, nullptr, nullptr};
         w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &i2, nullptr, nullptr};
-        w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 3, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &sampInfo, nullptr, nullptr};
+        w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 3, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &samp, nullptr, nullptr};
         vkUpdateDescriptorSets(device, static_cast<u32>(w.size()), w.data(), 0, nullptr);
     };
 
-    write1(m_gtaoSet, m_depthResolve.view);
-    write2(m_gtaoBlurSet, m_aoRaw.view, m_depthResolve.view);
-    write1(m_bloomPrefilterSet, m_hdrResolve.view);
+    // GTAO & GTAO Blur use nearest clamp on D32_SFLOAT depth (avoids silhouette depth-blend halos!)
+    write1(m_gtaoSet, m_depthResolve.view, nearestSampInfo);
+    write2(m_gtaoBlurSet, m_aoRaw.view, m_depthResolve.view, nearestSampInfo);
+    write1(m_bloomPrefilterSet, m_hdrResolve.view, linearSampInfo);
     for (u32 i = 0; i < BLOOM_MIPS - 1; ++i) {
-        write1(m_bloomDownSets[i], m_bloom[i].view);
-        write1(m_bloomUpSets[i], m_bloom[i + 1].view);
+        write1(m_bloomDownSets[i], m_bloom[i].view, linearSampInfo);
+        write1(m_bloomUpSets[i], m_bloom[i + 1].view, linearSampInfo);
     }
-    write3(m_compositeSet, m_hdrResolve.view, m_aoBlur.view, m_bloom[0].view);
+    write3(m_compositeSet, m_hdrResolve.view, m_aoBlur.view, m_bloom[0].view, linearSampInfo);
 }
 
 bool PostProcess::ensureSize(VulkanContext& vk, VkExtent2D extent) {
@@ -367,51 +378,28 @@ bool PostProcess::ensureSize(VulkanContext& vk, VkExtent2D extent) {
 
 void PostProcess::beginHdrMsaaPass(VkCommandBuffer cmd) {
     // Batch all 4 offscreen target transitions into a single vkCmdPipelineBarrier2
-    std::array<VkImageMemoryBarrier2, 4> barriers{};
-    auto fill = [](VkImageMemoryBarrier2& b, VkImage img, VkImageAspectFlags asp,
-                   VkImageLayout oldL, VkImageLayout newL,
-                   VkPipelineStageFlags2 srcS, VkAccessFlags2 srcA,
-                   VkPipelineStageFlags2 dstS, VkAccessFlags2 dstA) {
-        b.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        b.srcStageMask                    = srcS;
-        b.srcAccessMask                   = srcA;
-        b.dstStageMask                    = dstS;
-        b.dstAccessMask                   = dstA;
-        b.oldLayout                       = oldL;
-        b.newLayout                       = newL;
-        b.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-        b.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-        b.image                           = img;
-        b.subresourceRange.aspectMask     = asp;
-        b.subresourceRange.baseMipLevel   = 0;
-        b.subresourceRange.levelCount     = 1;
-        b.subresourceRange.baseArrayLayer = 0;
-        b.subresourceRange.layerCount     = 1;
+    std::array<VkImageMemoryBarrier2, 4> barriers = {
+        makeImageBarrier(m_msaaColor.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_NONE,
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
+        makeImageBarrier(m_hdrResolve.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
+        makeImageBarrier(m_msaaDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_NONE,
+                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT),
+        makeImageBarrier(m_depthResolve.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
     };
-
-    fill(barriers[0], m_msaaColor.image, VK_IMAGE_ASPECT_COLOR_BIT,
-         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_NONE,
-         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-
-    fill(barriers[1], m_hdrResolve.image, VK_IMAGE_ASPECT_COLOR_BIT,
-         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-
-    fill(barriers[2], m_msaaDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_NONE,
-         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
-
-    fill(barriers[3], m_depthResolve.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
     VkDependencyInfo dep{};
     dep.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -465,44 +453,35 @@ void PostProcess::endHdrMsaaAndRunPost(
     vkCmdEndRendering(cmd);
     if (vk) vk->writeGpuTimestamp(cmd, frameIndex, 2);
 
-    // Batch resolved HDR Color, resolved Depth, AO Raw, and Bloom Mip 0 transitions into 1 barrier
-    std::array<VkImageMemoryBarrier2, 4> postInitBarriers{};
-    auto fillB = [](VkImageMemoryBarrier2& b, VkImage img, VkImageAspectFlags asp,
-                    VkImageLayout oldL, VkImageLayout newL,
-                    VkPipelineStageFlags2 srcS, VkAccessFlags2 srcA,
-                    VkPipelineStageFlags2 dstS, VkAccessFlags2 dstA) {
-        b.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        b.srcStageMask                    = srcS;
-        b.srcAccessMask                   = srcA;
-        b.dstStageMask                    = dstS;
-        b.dstAccessMask                   = dstA;
-        b.oldLayout                       = oldL;
-        b.newLayout                       = newL;
-        b.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-        b.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-        b.image                           = img;
-        b.subresourceRange.aspectMask     = asp;
-        b.subresourceRange.baseMipLevel   = 0;
-        b.subresourceRange.levelCount     = 1;
-        b.subresourceRange.baseArrayLayer = 0;
-        b.subresourceRange.layerCount     = 1;
-    };
-    fillB(postInitBarriers[0], m_hdrResolve.image, VK_IMAGE_ASPECT_COLOR_BIT,
-          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    fillB(postInitBarriers[1], m_depthResolve.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-          VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    fillB(postInitBarriers[2], m_aoRaw.image, VK_IMAGE_ASPECT_COLOR_BIT,
-          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-    fillB(postInitBarriers[3], m_bloom[0].image, VK_IMAGE_ASPECT_COLOR_BIT,
-          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    // Batch resolved HDR Color, resolved Depth, AO Raw/Blur, and all Bloom mips into 1 barrier (saves 4 pipeline barriers!)
+    std::array<VkImageMemoryBarrier2, 4 + BLOOM_MIPS> postInitBarriers{};
+    postInitBarriers[0] = makeImageBarrier(
+        m_hdrResolve.image, VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    postInitBarriers[1] = makeImageBarrier(
+        m_depthResolve.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    postInitBarriers[2] = makeImageBarrier(
+        m_aoRaw.image, VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    postInitBarriers[3] = makeImageBarrier(
+        m_aoBlur.image, VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    for (u32 i = 0; i < BLOOM_MIPS; ++i) {
+        postInitBarriers[4 + i] = makeImageBarrier(
+            m_bloom[i].image, VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    }
     VkDependencyInfo postInitDep{};
     postInitDep.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     postInitDep.imageMemoryBarrierCount = static_cast<u32>(postInitBarriers.size());
@@ -563,13 +542,8 @@ void PostProcess::endHdrMsaaAndRunPost(
                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     }
 
-    // 2. Half-Res Bilateral Blur for GTAO
+    // 2. Half-Res Bilateral Blur for GTAO (m_aoBlur already transitioned in postInitBarriers)
     {
-        transitionImg(cmd, m_aoBlur.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-
         PostPushConstants pc{{
             1.0f / static_cast<f32>(m_aoBlur.extent.width),
             1.0f / static_cast<f32>(m_aoBlur.extent.height),
@@ -603,13 +577,8 @@ void PostProcess::endHdrMsaaAndRunPost(
                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     }
 
-    // 4. Dual-Kawase Bloom Downsample (Mip 0 -> 1 -> 2 -> 3)
+    // 4. Dual-Kawase Bloom Downsample (Mip 0 -> 1 -> 2 -> 3; m_bloom[1..3] already transitioned in postInitBarriers)
     for (u32 i = 1; i < BLOOM_MIPS; ++i) {
-        transitionImg(cmd, m_bloom[i].image, VK_IMAGE_ASPECT_COLOR_BIT,
-                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-
         PostPushConstants pc{{
             1.0f / static_cast<f32>(m_bloom[i - 1].extent.width),
             1.0f / static_cast<f32>(m_bloom[i - 1].extent.height),
@@ -730,6 +699,10 @@ void PostProcess::shutdown(VulkanContext& vk) {
         destroyDSL(m_layout2Tex);
         destroyDSL(m_layout1Tex);
 
+        if (m_nearestClamp != VK_NULL_HANDLE) {
+            vkDestroySampler(device, m_nearestClamp, nullptr);
+            m_nearestClamp = VK_NULL_HANDLE;
+        }
         if (m_linearClamp != VK_NULL_HANDLE) {
             vkDestroySampler(device, m_linearClamp, nullptr);
             m_linearClamp = VK_NULL_HANDLE;

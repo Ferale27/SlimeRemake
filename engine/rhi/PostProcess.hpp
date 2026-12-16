@@ -14,14 +14,15 @@ namespace slime {
 
 class VulkanContext;
 
-// Self-contained HDR (RGBA16F) + MSAA 4x + Half-Res GTAO + 4-Level Dual-Kawase Bloom + Stylized Composite.
+// Self-contained HDR (B10G11R11F / RGBA16F fallback) + MSAA 4x + Half-Res GTAO + 4-Level Dual-Kawase Bloom + Stylized Composite.
 class PostProcess {
 public:
-    static constexpr VkFormat              HDR_FORMAT   = VK_FORMAT_R16G16B16A16_SFLOAT;
-    static constexpr VkFormat              AO_FORMAT    = VK_FORMAT_R8_UNORM;
-    static constexpr VkFormat              DEPTH_FORMAT = VK_FORMAT_D32_SFLOAT;
-    static constexpr VkSampleCountFlagBits MSAA_SAMPLES = VK_SAMPLE_COUNT_4_BIT;
-    static constexpr u32                   BLOOM_MIPS   = 4;
+    static constexpr VkFormat              HDR_FORMAT_PREFERRED = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    static constexpr VkFormat              HDR_FORMAT_FALLBACK  = VK_FORMAT_R16G16B16A16_SFLOAT;
+    static constexpr VkFormat              AO_FORMAT            = VK_FORMAT_R8_UNORM;
+    static constexpr VkFormat              DEPTH_FORMAT         = VK_FORMAT_D32_SFLOAT;
+    static constexpr VkSampleCountFlagBits MSAA_SAMPLES         = VK_SAMPLE_COUNT_4_BIT;
+    static constexpr u32                   BLOOM_MIPS           = 4;
 
     PostProcess() = default;
     ~PostProcess() = default;
@@ -55,7 +56,7 @@ public:
     // 3. Draws the final fullscreen composite (HDR * GTAO + Bloom -> Stylized Tone Map) inside the swapchain pass.
     void renderComposite(VkCommandBuffer cmd);
 
-    [[nodiscard]] VkFormat              hdrFormat() const noexcept { return HDR_FORMAT; }
+    [[nodiscard]] VkFormat              hdrFormat() const noexcept { return m_hdrFormat; }
     [[nodiscard]] VkFormat              depthFormat() const noexcept { return DEPTH_FORMAT; }
     [[nodiscard]] VkSampleCountFlagBits msaaSamples() const noexcept { return MSAA_SAMPLES; }
 
@@ -76,6 +77,7 @@ private:
     void destroyRenderTargets(VulkanContext& vk);
     void updateDescriptorSets(VkDevice device);
 
+    VkFormat   m_hdrFormat = HDR_FORMAT_FALLBACK;
     VkExtent2D m_extent{0, 0};
 
     TargetImage                         m_msaaColor{};
@@ -86,7 +88,8 @@ private:
     TargetImage                         m_aoBlur{};
     std::array<TargetImage, BLOOM_MIPS> m_bloom{};
 
-    VkSampler             m_linearClamp = VK_NULL_HANDLE;
+    VkSampler             m_linearClamp  = VK_NULL_HANDLE;
+    VkSampler             m_nearestClamp = VK_NULL_HANDLE;
     VkDescriptorPool      m_descPool    = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_layout1Tex  = VK_NULL_HANDLE; // binding 0: tex0, binding 1: sampler
     VkDescriptorSetLayout m_layout2Tex  = VK_NULL_HANDLE; // binding 0: tex0, binding 1: tex1, binding 2: sampler

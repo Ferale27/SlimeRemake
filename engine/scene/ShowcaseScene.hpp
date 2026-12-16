@@ -6,6 +6,7 @@
 #include "rhi/BindlessHeap.hpp"
 #include "rhi/Buffer.hpp"
 #include "rhi/VulkanContext.hpp"
+#include "scene/SceneTypes.hpp"
 
 #include <array>
 #include <filesystem>
@@ -39,34 +40,10 @@ public:
     void render(VkCommandBuffer cmd, u32 frameIndex, VkExtent2D extent);
 
 private:
-    struct alignas(16) SceneUniformsGpu {
-        glm::mat4 viewProj{1.0f};
-        glm::mat4 invViewProj{1.0f};
-        glm::vec4 cameraPosTime{0.0f};
-        glm::vec4 ambientSky{0.8392f, 0.6980f, 0.5216f, 1.0f};
-        glm::vec4 ambientGround{0.8392f, 0.6975f, 0.5233f, 1.0f};
-        glm::vec4 sunDirIntensity{0.45f, 0.78f, -0.42f, 1.0f};
-        glm::vec4 sunColor{1.0f, 0.96f, 0.88f, 1.0f};
-        glm::vec4 fogColor{0.4314f, 0.8784f, 0.6902f, 0.0f};
-        glm::vec4 skyZenith{0.059f, 0.514f, 0.651f, 11.5f};
-        glm::vec4 skyHorizon{0.431f, 0.882f, 0.694f, 0.0f};
-        glm::vec4 fogParams{0.0042f, 38.0f, -2.0f, 0.045f};
-        glm::vec4 pointLightPosRadius[4]{};
-        glm::vec4 pointLightColor[4]{};
-    };
-
     struct alignas(16) ObjectDataGpu {
         glm::mat4 model{1.0f};
         glm::mat4 normalMat{1.0f};
     };
-
-    struct DrawPushConstants {
-        u32 objectIdx = 0;
-        u32 matIdx    = 0;
-        u32 flags     = 0;
-        u32 pad       = 0;
-    };
-    static_assert(sizeof(DrawPushConstants) == 16);
 
     struct PerFrameGpu {
         GpuBuffer       sceneUbo;

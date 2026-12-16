@@ -43,11 +43,24 @@ namespace PlayerConstants {
     inline constexpr f32 JETPACK_THRUST_FORCE        = 0.022f; // Jetpack1 state lift per fixed tick
 
     inline constexpr f32 VAC_MAX_DIST                = 20.0f;
-    inline constexpr f32 VAC_CAPTURE_DIST            = 1.0f;
-    inline constexpr f32 VAC_EJECT_SPEED             = 25.0f;
+    inline constexpr f32 VAC_CAPTURE_DIST            = 1.5f;   // level3 WeaponVacuum serialized override
+    inline constexpr f32 VAC_EJECT_SPEED             = 30.0f;  // level3 WeaponVacuum serialized override
     inline constexpr f32 VAC_SHOOT_COOLDOWN          = 0.24f;
-    inline constexpr f32 VAC_MIN_SPRING              = 5.0f;
-    inline constexpr f32 VAC_MAX_SPRING              = 20.0f;
+    inline constexpr f32 VAC_MIN_JOINT_SPEED         = 3.0f;
+    inline constexpr f32 VAC_MAX_JOINT_SPEED         = 6.0f;
+    inline constexpr f32 VAC_MIN_SPRING              = 50.0f;  // level3 WeaponVacuum serialized override
+    inline constexpr f32 VAC_MAX_SPRING              = 200.0f; // level3 WeaponVacuum serialized override
+    inline constexpr f32 VAC_SPRING_DAMPER           = 20.0f;  // VacJoint prefab m_Damper
+    inline constexpr f32 VAC_JOINT_BREAK_FORCE       = 150.0f; // VacJoint prefab m_BreakForce
+    inline constexpr f32 VAC_JOINT_TOLERANCE         = 0.025f; // VacJoint prefab m_Tolerance
+    inline constexpr f32 VAC_FLING_REDUCTION         = 0.5f;   // VacJointBreaker.FLING_REDUCTION_FACTOR
+    inline constexpr f32 VAC_RELEASE_DELAY           = 1.0f;   // Vacuumable.VAC_RELEASE_DELAY
+    inline constexpr f32 VAC_FACING_SPEED            = 10.0f;  // WeaponVacuum.facingSpeed
+    inline constexpr f32 VAC_SHOOT_SCALE_UP_TIME     = 0.1f;   // WeaponVacuum.SHOOT_SCALE_UP_TIME
+    inline constexpr f32 VAC_SHOOT_SCALE_FACTOR      = 0.2f;   // WeaponVacuum.SHOOT_SCALE_FACTOR
+    inline constexpr f32 VAC_CONSUME_SCALE_DOWN_TIME = 0.2f;   // WeaponVacuum.CONSUME_SCALE_DOWN_TIME
+    inline constexpr f32 VAC_CONSUME_SCALE_FACTOR    = 0.1f;   // WeaponVacuum.CONSUME_SCALE_FACTOR
+    inline constexpr f32 VAC_LOCK_DIST               = 1.0f;   // LockPos local y = 1.0m
     inline constexpr f32 VAC_AIRBURST_POWER          = 1200.0f;
     inline constexpr f32 VAC_AIRBURST_RADIUS         = 20.0f;
     inline constexpr f32 VAC_AIRBURST_ENERGY         = 20.0f;
@@ -112,9 +125,13 @@ public:
 
     [[nodiscard]] glm::vec3 eyePosition() const noexcept { return m_eyePos; }
     [[nodiscard]] glm::vec3 feetPosition() const noexcept { return m_feetPos; }
+    [[nodiscard]] glm::vec3 velocity() const noexcept { return m_actualVel; }
     [[nodiscard]] glm::vec3 forwardDir() const noexcept;
     [[nodiscard]] glm::vec3 rightDir() const noexcept;
+    [[nodiscard]] glm::vec3 upDir() const noexcept;
     [[nodiscard]] glm::vec3 vacNozzlePosition() const noexcept;
+    [[nodiscard]] glm::vec3 prevVacNozzlePosition() const noexcept { return m_prevVacOrigin; }
+    [[nodiscard]] bool      hasPrevVacNozzle() const noexcept { return m_hasPrevVacOrigin; }
 
     [[nodiscard]] VacMode vacMode() const noexcept { return m_vacMode; }
     [[nodiscard]] f32     energy() const noexcept { return m_state.energy; }
@@ -123,23 +140,32 @@ public:
     [[nodiscard]] const std::array<AmmoSlot, 4>& ammoSlots() const noexcept { return m_ammo; }
     [[nodiscard]] u32 selectedSlot() const noexcept { return m_selectedSlot; }
 
+    [[nodiscard]] bool hasAmmoSpace(u8 typeId) const noexcept;
     [[nodiscard]] bool tryAddAmmo(u8 typeId);
+    [[nodiscard]] bool consumeShootHeldRequest(glm::vec3& outOrigin, glm::vec3& outDir);
     [[nodiscard]] bool consumeShootRequest(u8& outTypeId, glm::vec3& outOrigin, glm::vec3& outDir);
     [[nodiscard]] bool consumeAirBurstRequest(glm::vec3& outOrigin, glm::vec3& outDir);
 
 private:
     PlayerKinematicsState   m_state{};
+    glm::vec3               m_prevFeetPos{0.0f};
     glm::vec3               m_feetPos{0.0f};
     glm::vec3               m_eyePos{0.0f, 1.55f, 0.0f};
     glm::vec3               m_actualVel{0.0f};
-    f32                     m_yaw   = 0.0f; // Looking toward +Z (slimes/house)
-    f32                     m_pitch = -0.05f;
-    f32                     m_fixedAccum = 0.0f;
+    f32                     m_yaw              = 0.0f; // Looking toward +Z (slimes/house)
+    f32                     m_pitch            = -0.05f;
+    f32                     m_fixedAccum       = 0.0f;
+    bool                    m_jumpPressedLatch = false;
 
-    VacMode                 m_vacMode      = VacMode::None;
-    f32                     m_shootTimer   = 0.0f;
-    bool                    m_burstPending = false;
-    u32                     m_selectedSlot = 0;
+    VacMode                 m_vacMode          = VacMode::None;
+    f32                     m_shootTimer       = 0.0f;
+    bool                    m_burstPending     = false;
+    bool                    m_launchedHeld     = false;
+    bool                    m_prevLeftDown     = false;
+    bool                    m_prevRightDown    = false;
+    glm::vec3               m_prevVacOrigin{0.0f};
+    bool                    m_hasPrevVacOrigin = false;
+    u32                     m_selectedSlot     = 0;
     std::array<AmmoSlot, 4> m_ammo{};
 };
 

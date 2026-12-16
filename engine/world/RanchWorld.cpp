@@ -4,6 +4,7 @@
 #include "rhi/BindlessHeap.hpp"
 #include "rhi/VulkanContext.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -11,26 +12,12 @@
 
 #include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/type_ptr.hpp>
+#include <glm/vec2.hpp>
 #include <nlohmann/json.hpp>
 
 namespace slime {
 
 namespace {
-
-#pragma pack(push, 1)
-struct SmeshHeaderDisk {
-    char magic[4];
-    u32  version;
-    u32  vertexCount;
-    u32  indexCount;
-    u32  submeshCount;
-    u32  attributeFlags;
-    u32  reserved0;
-    f32  aabbMin[3];
-    f32  aabbMax[3];
-    u8   pad[12];
-};
-#pragma pack(pop)
 
 struct SubmeshSlice {
     u32       firstIndex   = 0;
@@ -40,35 +27,27 @@ struct SubmeshSlice {
     f32       localRadius  = 1.0f;
 };
 
-bool readSmeshPayload(
-    const std::filesystem::path& path,
-    std::vector<CookedVertex>&   outVerts,
-    std::vector<u32>&            outIndices,
-    std::vector<CookedSubmesh>&  outSubmeshes
-) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) return false;
-    const auto sz = static_cast<usize>(f.tellg());
-    if (sz < sizeof(SmeshHeaderDisk)) return false;
-    f.seekg(0);
+enum class RenderBucket : u8 {
+    Opaque = 0,
+    Cutout = 1,
+    Glass  = 2,
+};
 
-    SmeshHeaderDisk hdr{};
-    f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (std::memcmp(hdr.magic, "SMSH", 4) != 0 || hdr.version != 1) return false;
+struct BucketBuild {
+    std::vector<VkDrawIndexedIndirectCommand> cmds;
+    std::vector<glm::vec4>                    spheres;
+    std::vector<RanchInstanceGpu>             insts;
+};
 
-    outSubmeshes.resize(hdr.submeshCount);
-    f.read(reinterpret_cast<char*>(outSubmeshes.data()),
-           static_cast<std::streamsize>(hdr.submeshCount * sizeof(CookedSubmesh)));
-
-    outVerts.resize(hdr.vertexCount);
-    f.read(reinterpret_cast<char*>(outVerts.data()),
-           static_cast<std::streamsize>(hdr.vertexCount * sizeof(CookedVertex)));
-
-    outIndices.resize(hdr.indexCount);
-    f.read(reinterpret_cast<char*>(outIndices.data()),
-           static_cast<std::streamsize>(hdr.indexCount * sizeof(u32)));
-
-    return f.good();
+inline bool sphereInFrustum(const glm::vec4& s, const glm::vec4 planes[6]) noexcept {
+    const f32 negR = -s.w;
+    for (u32 i = 0; i < 6; ++i) {
+        const glm::vec4& p = planes[i];
+        if (p.x * s.x + p.y * s.y + p.z * s.z + p.w < negR) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -80,7 +59,7 @@ bool RanchWorld::init(
 ) {
     using json = nlohmann::json;
 
-    // 1. Load materials.json & bindless textures
+    // 1. Load materials.json & batch-stage all bindless textures into 1 single GPU upload
     json matsJson;
     {
         std::ifstream mf(ranchCookedRoot / "materials.json");
@@ -91,94 +70,148 @@ bool RanchWorld::init(
         mf >> matsJson;
     }
 
-    auto resolveTex = [&](const std::string& rel, u32 fallback, f32 alphaCutoff = 0.0f) -> u32 {
+    auto resolveTex = [&](const std::string& rel, u32 fallback, f32 alphaCutoff = 0.0f, bool preferR8 = false) -> u32 {
         if (rel.empty()) return fallback;
-        return heap.loadTexture(vk, ranchCookedRoot / rel, true, alphaCutoff);
+        return heap.loadTexture(vk, ranchCookedRoot / rel, true, alphaCutoff, preferR8);
     };
 
-    std::vector<RanchMatGpu> materials;
+    heap.beginBatch();
+
+    std::vector<RanchMatGpu>  materials;
+    std::vector<RenderBucket> matBuckets;
     materials.reserve(matsJson.size());
+    matBuckets.reserve(matsJson.size());
+
     for (const auto& jm : matsJson) {
         RanchMatGpu m{};
         auto readV4 = [&](const char* key, const glm::vec4& fb) -> glm::vec4 {
             if (!jm.contains(key) || jm[key].size() < 4) return fb;
             return {jm[key][0].get<f32>(), jm[key][1].get<f32>(), jm[key][2].get<f32>(), jm[key][3].get<f32>()};
         };
+        auto readV2 = [&](const char* key, const glm::vec2& fb) -> glm::vec2 {
+            if (!jm.contains(key) || jm[key].size() < 2) return fb;
+            return {jm[key][0].get<f32>(), jm[key][1].get<f32>()};
+        };
+
         m.baseColor = readV4("base_color", {1.0f, 1.0f, 1.0f, 1.0f});
         m.rampUpper = readV4("ramp_upper", m.rampUpper);
         m.rampLower = readV4("ramp_lower", m.rampLower);
 
-        const auto& ps = jm.contains("primary_scale") ? jm["primary_scale"] : json::array({1.0f, 1.0f});
-        const auto& detS = jm.contains("detail_scale") ? jm["detail_scale"] : json::array({0.2f, 0.2f});
-        const auto& ts = jm.contains("topper_main_scale") ? jm["topper_main_scale"] : json::array({0.25f, 0.25f});
-        const auto& td = jm.contains("topper_detail_scale") ? jm["topper_detail_scale"] : json::array({0.2f, 0.2f});
-        const auto& ns = jm.contains("noise_scale") ? jm["noise_scale"] : json::array({0.2f, 0.2f});
-        const auto& ds = jm.contains("depth_scale") ? jm["depth_scale"] : json::array({0.25f, 0.25f});
+        const glm::vec2 ps   = readV2("primary_scale",        {1.0f, 1.0f});
+        const glm::vec2 po   = readV2("primary_offset",       {0.0f, 0.0f});
+        const glm::vec2 detS = readV2("detail_scale",         {0.2f, 0.2f});
+        const glm::vec2 ts   = readV2("topper_main_scale",    {0.25f, 0.25f});
+        const glm::vec2 td   = readV2("topper_detail_scale",  {0.2f, 0.2f});
+        const glm::vec2 tdo  = readV2("topper_detail_offset", {0.0f, 0.0f});
+        const glm::vec2 ns   = readV2("noise_scale",          {0.2f, 0.2f});
+        const glm::vec2 ds   = readV2("depth_scale",          {0.25f, 0.25f});
+        const glm::vec2 tds  = readV2("topper_depth_scale",   ds);
+        const glm::vec2 aos  = readV2("ao_scale",             {1.0f, 1.0f});
 
-        // Pack real detail_scale into unused rampUpper.w / rampLower.w (keeps RanchMatGpu == 400 bytes)
-        m.rampUpper.w = detS[0].get<f32>();
-        m.rampLower.w = (detS.size() > 1) ? detS[1].get<f32>() : detS[0].get<f32>();
+        // Pack detail_scale into unused rampUpper.w / rampLower.w (keeps RanchMatGpu == 400 bytes)
+        m.rampUpper.w = detS.x;
+        m.rampLower.w = detS.y;
 
-        m.scales0 = {
-            ps[0].get<f32>(),
-            ps[1].get<f32>(),
-            ts[0].get<f32>(),
-            td[0].get<f32>(),
-        };
+        m.scales0 = {ps.x, ps.y, ts.x, td.x};
         m.scales1 = {
-            ns[0].get<f32>(),
-            ds[0].get<f32>(),
+            ns.x,
+            ds.x,
             jm.value("topper_coverage", 0.75f),
             jm.value("topper_depth_strength", 0.5f),
         };
-        const std::string shaderName = jm.value("shader", "");
-        const bool isLeaves  = shaderName.find("Leaves")  != std::string::npos;
-        const bool isGrassUV = shaderName.find("GrassUV") != std::string::npos;
-        f32 matMode = 0.0f;
-        if (jm.value("is_window", false))       matMode = 2.0f;
-        else if (jm.value("is_recolor", false)) matMode = 1.0f;
-        else if (isLeaves)                      matMode = 3.0f;
-        else if (isGrassUV)                     matMode = 4.0f;
 
-        const f32 alphaCutoff = jm.value("alpha_cutoff", 0.0f);
+        const std::string shaderName = jm.value("shader", "");
+        const bool isWindow      = jm.value("is_window", false);
+        const bool isRecolor     = jm.value("is_recolor", false);
+        const bool isLeaves      = jm.value("is_leaves", shaderName.find("Leaves") != std::string::npos);
+        const bool isGrassUV     = shaderName.find("GrassUV") != std::string::npos;
+        const bool isGlass       = jm.value("is_glass", false);
+        const bool isVacGlass    = jm.value("is_vac_glass", false);
+        const bool isSpecialProp = jm.value("is_special_prop", false);
+
+        f32 matMode = 0.0f;
+        if (isWindow)           matMode = 2.0f;
+        else if (isRecolor)     matMode = 1.0f;
+        else if (isLeaves)      matMode = 3.0f;
+        else if (isGrassUV)     matMode = 4.0f;
+        else if (isGlass)       matMode = 5.0f;
+        else if (isSpecialProp) matMode = 6.0f;
+
+        const f32 alphaCutoff = isLeaves ? 0.0f : jm.value("alpha_cutoff", 0.0f);
         m.flags = {
             jm.value("is_triplanar", false) ? 1.0f : 0.0f,
             jm.value("is_topper_only", false) ? 1.0f : 0.0f,
             alphaCutoff,
             matMode,
         };
-        m.extraFlags = {
-            jm.value("use_mesh_uvs", false) ? 1.0f : 0.0f,
-            jm.value("has_topper", false) ? 1.0f : 0.0f,
-            jm.value("ao_uv1", false) ? 1.0f : 0.0f,
-            jm.value("override_uv1", false) ? 1.0f : 0.0f,
-        };
 
-        m.primaryTexIdx      = resolveTex(jm.value("primary_tex", ""),      heap.whiteTextureIndex(), alphaCutoff);
-        m.detailTexIdx       = resolveTex(jm.value("detail_tex", ""),       heap.whiteTextureIndex());
-        m.topperMainTexIdx   = resolveTex(jm.value("topper_main_tex", ""),  heap.whiteTextureIndex());
-        m.topperDetailTexIdx = resolveTex(jm.value("topper_detail_tex", ""),heap.whiteTextureIndex());
-        m.noiseTexIdx        = resolveTex(jm.value("noise_tex", ""),        heap.blackTextureIndex());
-        m.depthTexIdx        = resolveTex(jm.value("depth_tex", ""),        heap.whiteTextureIndex());
-        m.aoTexIdx           = resolveTex(jm.value("ao_tex", ""),           heap.whiteTextureIndex());
-        m.overrideTexIdx     = resolveTex(jm.value("override_tex", ""),     0u);
+        m.primaryTexIdx      = resolveTex(jm.value("primary_tex", ""),       heap.whiteTextureIndex(), alphaCutoff, false);
+        m.detailTexIdx       = resolveTex(jm.value("detail_tex", ""),        heap.whiteTextureIndex(), 0.0f, false);
+        m.topperMainTexIdx   = resolveTex(jm.value("topper_main_tex", ""),   heap.whiteTextureIndex(), 0.0f, false);
+        m.topperDetailTexIdx = resolveTex(jm.value("topper_detail_tex", ""), heap.whiteTextureIndex(), 0.0f, false);
+        m.noiseTexIdx        = resolveTex(jm.value("noise_tex", ""),         heap.blackTextureIndex(), 0.0f, true);
+        m.depthTexIdx        = resolveTex(jm.value("depth_tex", ""),         heap.whiteTextureIndex(), 0.0f, true);
+        // Recolor AO only reads .r and .a (auto-preserves RGBA8 when alpha != 255, e.g. ao_corral); Window ao_tex holds DXT5nm _Normal
+        m.aoTexIdx           = resolveTex(jm.value("ao_tex", ""),            heap.whiteTextureIndex(), 0.0f, isRecolor);
+        m.overrideTexIdx     = resolveTex(jm.value("override_tex", ""),      0u,                       0.0f, false);
 
-        if (jm.contains("recolor_dark") && jm["recolor_dark"].size() == 8) {
-            for (u32 ci = 0; ci < 8; ++ci) {
-                const auto& c = jm["recolor_dark"][ci];
-                m.recolorDark[ci] = {c[0].get<f32>(), c[1].get<f32>(), c[2].get<f32>(), c[3].get<f32>()};
+        if (isRecolor) {
+            m.extraFlags = {
+                jm.value("nrm_triplanar", true) ? 1.0f : 0.0f,
+                jm.value("nrm_uv1", false) ? 1.0f : 0.0f,
+                jm.value("ao_uv1", false) ? 1.0f : 0.0f,
+                jm.value("override_uv1", false) ? 1.0f : 0.0f,
+            };
+            m.scales1.z = jm.value("rim_strength", 0.5f);
+            if (jm.contains("recolor_dark") && jm["recolor_dark"].size() == 8) {
+                for (u32 ci = 0; ci < 8; ++ci) {
+                    const auto& c = jm["recolor_dark"][ci];
+                    m.recolorDark[ci] = {c[0].get<f32>(), c[1].get<f32>(), c[2].get<f32>(), c[3].get<f32>()};
+                }
             }
-        }
-        if (jm.contains("recolor_lit") && jm["recolor_lit"].size() == 8) {
-            for (u32 ci = 0; ci < 8; ++ci) {
-                const auto& c = jm["recolor_lit"][ci];
-                m.recolorLit[ci] = {c[0].get<f32>(), c[1].get<f32>(), c[2].get<f32>(), c[3].get<f32>()};
+            if (jm.contains("recolor_lit") && jm["recolor_lit"].size() == 8) {
+                for (u32 ci = 0; ci < 8; ++ci) {
+                    const auto& c = jm["recolor_lit"][ci];
+                    m.recolorLit[ci] = {c[0].get<f32>(), c[1].get<f32>(), c[2].get<f32>(), c[3].get<f32>()};
+                }
             }
+        } else if (isWindow) {
+            // Pack Unity _Interior_ST and _IneriorFurniture_ST into unused recolorDark[0..1]
+            m.recolorDark[0] = {ps.x, ps.y, po.x, po.y};
+            m.recolorDark[1] = {td.x, td.y, tdo.x, tdo.y};
+            m.extraFlags     = {jm.value("furniture_spread", 0.333f), aos.x, 0.0f, 0.0f};
+        } else if (isGlass) {
+            m.extraFlags = {isVacGlass ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+        } else if (isSpecialProp) {
+            const bool hasMatcap = !jm.value("topper_main_tex", "").empty();
+            m.extraFlags = {hasMatcap ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+        } else {
+            // Paintlight / Standard: pack _TopperDepth into unused aoTexIdx and its scale in recolorDark[0].xy
+            m.extraFlags = {
+                jm.value("use_mesh_uvs", false) ? 1.0f : 0.0f,
+                jm.value("has_topper", false) ? 1.0f : 0.0f,
+                jm.value("top_or_bottom", 0.0f),
+                jm.value("gloss", 0.0f),
+            };
+            const std::string tdRel = jm.value("topper_depth_tex", "");
+            m.aoTexIdx       = tdRel.empty() ? m.depthTexIdx : resolveTex(tdRel, m.depthTexIdx, 0.0f, true);
+            m.recolorDark[0] = {tds.x, tds.y, detS.x, detS.y};
         }
+
+        RenderBucket bucket = RenderBucket::Opaque;
+        if (isGlass)               bucket = RenderBucket::Glass;
+        else if (alphaCutoff > 0.0f) bucket = RenderBucket::Cutout;
+
         materials.push_back(m);
+        matBuckets.push_back(bucket);
     }
 
-    // 2. Load ranch_instances.json & build unified Megabuffer
+    if (!heap.flushBatch(vk)) {
+        log::error("RanchWorld: batched texture upload failed");
+        return false;
+    }
+
+    // 2. Load ranch_instances.json & build unified Megabuffer using shared readSmeshCpu()
     json instJson;
     {
         std::ifstream inf(ranchCookedRoot / "ranch_instances.json");
@@ -221,7 +254,7 @@ bool RanchWorld::init(
         std::vector<u32>           indices;
         std::vector<CookedSubmesh> submeshes;
         const auto mPath = ranchCookedRoot / meshPaths[mi].get<std::string>();
-        if (!readSmeshPayload(mPath, verts, indices, submeshes)) {
+        if (!readSmeshCpu(mPath, verts, indices, submeshes)) {
             log::error("RanchWorld: failed loading mesh '{}'", mPath.string());
             return false;
         }
@@ -257,14 +290,12 @@ bool RanchWorld::init(
         }
     }
 
-    // 3. Build Multi-Draw Indirect commands + GPU Instance table + World Bounding Spheres
+    // 3. Partition Multi-Draw Indirect commands into [Opaque | Cutout | Glass]
     const auto& jsonInstances = instJson["instances"];
-    m_allIndirectCmds.clear();
-    m_worldSpheres.clear();
-    std::vector<RanchInstanceGpu> gpuInstances;
-    m_allIndirectCmds.reserve(jsonInstances.size());
-    m_worldSpheres.reserve(jsonInstances.size());
-    gpuInstances.reserve(jsonInstances.size());
+    std::array<BucketBuild, 3> buckets{};
+    buckets[0].cmds.reserve(jsonInstances.size());
+    buckets[0].spheres.reserve(jsonInstances.size());
+    buckets[0].insts.reserve(jsonInstances.size());
 
     for (const auto& ji : jsonInstances) {
         const u32 meshIdx    = ji["meshIdx"].get<u32>();
@@ -283,40 +314,60 @@ bool RanchWorld::init(
         }
         const glm::mat4 model = glm::make_mat4(rawMat);
 
-        const u32 drawIdx = static_cast<u32>(m_allIndirectCmds.size());
-
         VkDrawIndexedIndirectCommand cmd{};
         cmd.indexCount    = slice.indexCount;
         cmd.instanceCount = 1;
         cmd.firstIndex    = slice.firstIndex;
         cmd.vertexOffset  = slice.vertexOffset;
-        cmd.firstInstance = drawIdx;
-        m_allIndirectCmds.push_back(cmd);
 
-        // Compute world-space bounding sphere from submesh local sphere + model max axis scale
         const glm::vec3 worldCenter = glm::vec3(model * glm::vec4(slice.localCenter, 1.0f));
         const f32 sx = glm::length(glm::vec3(model[0]));
         const f32 sy = glm::length(glm::vec3(model[1]));
         const f32 sz = glm::length(glm::vec3(model[2]));
-        const f32 worldRadius = slice.localRadius * std::max({sx, sy, sz, 0.01f});
-        m_worldSpheres.emplace_back(worldCenter, worldRadius);
+        const glm::vec4 sphere{worldCenter, slice.localRadius * std::max({sx, sy, sz, 0.01f})};
 
         RanchInstanceGpu inst{};
         inst.model     = model;
         inst.normalMat = glm::inverseTranspose(model);
         inst.matIdx    = matIdx;
-        gpuInstances.push_back(inst);
+
+        auto& b = buckets[static_cast<usize>(matBuckets[matIdx])];
+        b.cmds.push_back(cmd);
+        b.spheres.push_back(sphere);
+        b.insts.push_back(inst);
     }
 
-    m_drawCount = static_cast<u32>(m_allIndirectCmds.size());
+    m_opaqueCount = static_cast<u32>(buckets[0].cmds.size());
+    m_cutoutCount = static_cast<u32>(buckets[1].cmds.size());
+    m_glassCount  = static_cast<u32>(buckets[2].cmds.size());
+    m_drawCount   = m_opaqueCount + m_cutoutCount + m_glassCount;
+
     if (m_drawCount == 0) {
         log::error("RanchWorld: 0 drawable instances");
         return false;
     }
 
-    // 4. Upload Megabuffer, Instances, and Materials to device-local GPU memory
-    //    Create per-frame host-visible indirect buffers for frustum-culled Main + 3 CSM passes
-    const VkDeviceSize indirectBytes = static_cast<VkDeviceSize>(m_drawCount) * PASS_COUNT * sizeof(VkDrawIndexedIndirectCommand);
+    m_allIndirectCmds.clear();
+    m_worldSpheres.clear();
+    std::vector<RanchInstanceGpu> gpuInstances;
+    m_allIndirectCmds.reserve(m_drawCount);
+    m_worldSpheres.reserve(m_drawCount);
+    gpuInstances.reserve(m_drawCount);
+
+    for (auto& b : buckets) {
+        for (usize i = 0; i < b.cmds.size(); ++i) {
+            b.cmds[i].firstInstance = static_cast<u32>(m_allIndirectCmds.size());
+            m_allIndirectCmds.push_back(b.cmds[i]);
+            m_worldSpheres.push_back(b.spheres[i]);
+            gpuInstances.push_back(b.insts[i]);
+        }
+    }
+
+    // 4. Upload Megabuffer, Instances, and Materials + create per-frame indirect buffers
+    //    Indirect capacity per frame = m_drawCount (Main) + SHADOW_CASCADES * m_opaqueCount (CSM)
+    const u32 totalIndirectSlots = m_drawCount + SHADOW_CASCADES * std::max(1u, m_opaqueCount);
+    const VkDeviceSize indirectBytes = static_cast<VkDeviceSize>(totalIndirectSlots) * sizeof(VkDrawIndexedIndirectCommand);
+
     bool ok =
         uploadToDeviceBuffer(vk, megaVertices.data(), megaVertices.size() * sizeof(CookedVertex),
                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, m_megaVertexBuffer) &&
@@ -330,10 +381,18 @@ bool RanchWorld::init(
     for (u32 f = 0; f < MAX_FRAMES && ok; ++f) {
         ok = createGpuBuffer(vk, indirectBytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, true, m_indirectBuffers[f]);
         if (ok) {
-            for (u32 p = 0; p < PASS_COUNT; ++p) {
-                auto* dst = static_cast<VkDrawIndexedIndirectCommand*>(m_indirectBuffers[f].mappedPtr) + (p * m_drawCount);
-                std::memcpy(dst, m_allIndirectCmds.data(), m_drawCount * sizeof(VkDrawIndexedIndirectCommand));
-                m_visibleCounts[f][p] = m_drawCount;
+            auto* base = static_cast<VkDrawIndexedIndirectCommand*>(m_indirectBuffers[f].mappedPtr);
+            std::memcpy(base, m_allIndirectCmds.data(), m_drawCount * sizeof(VkDrawIndexedIndirectCommand));
+            m_visOpaque[f] = m_opaqueCount;
+            m_visCutout[f] = m_cutoutCount;
+            m_visGlass[f]  = m_glassCount;
+            for (u32 c = 0; c < SHADOW_CASCADES; ++c) {
+                if (m_opaqueCount > 0) {
+                    std::memcpy(base + m_drawCount + c * m_opaqueCount,
+                                m_allIndirectCmds.data(),
+                                m_opaqueCount * sizeof(VkDrawIndexedIndirectCommand));
+                }
+                m_visShadow[f][c] = m_opaqueCount;
             }
         }
     }
@@ -343,49 +402,89 @@ bool RanchWorld::init(
         return false;
     }
 
-    log::info("RanchWorld Megabuffer ready: {} verts, {} tris, {} materials, {} indirect draws (Frustum+CSM Culled MDI!)",
-              megaVertices.size(), megaIndices.size() / 3, materials.size(), m_drawCount);
+    log::info("RanchWorld Megabuffer ready: {} verts, {} tris, {} mats, {} draws (Opaque={}, Cutout={}, Glass={})",
+              megaVertices.size(), megaIndices.size() / 3, materials.size(),
+              m_drawCount, m_opaqueCount, m_cutoutCount, m_glassCount);
     return true;
 }
 
-void RanchWorld::cullAndUpload(u32 frameIndex, u32 passSlot, const std::array<glm::vec4, 6>& planes) noexcept {
-    if (m_drawCount == 0 || frameIndex >= MAX_FRAMES || passSlot >= PASS_COUNT) return;
+u32 RanchWorld::cullShadowCascade(
+    u32             frameIndex,
+    u32             cascadeIdx,
+    const glm::vec4 frustumPlanes[6],
+    f32             minRadius
+) noexcept {
+    if (m_opaqueCount == 0 || frameIndex >= MAX_FRAMES || cascadeIdx >= SHADOW_CASCADES) {
+        return 0u;
+    }
     auto* dst = static_cast<VkDrawIndexedIndirectCommand*>(m_indirectBuffers[frameIndex].mappedPtr)
-                + (static_cast<usize>(passSlot) * m_drawCount);
+                + m_drawCount + (static_cast<usize>(cascadeIdx) * m_opaqueCount);
 
-    const glm::vec4 p0 = planes[0];
-    const glm::vec4 p1 = planes[1];
-    const glm::vec4 p2 = planes[2];
-    const glm::vec4 p3 = planes[3];
-    const glm::vec4 p4 = planes[4];
-    const glm::vec4 p5 = planes[5];
-
-    u32 vis = 0;
     const glm::vec4* spheres = m_worldSpheres.data();
     const VkDrawIndexedIndirectCommand* cmds = m_allIndirectCmds.data();
-    for (u32 i = 0; i < m_drawCount; ++i) {
-        const glm::vec4 s = spheres[i];
-        const f32 negR = -s.w;
-        if (p0.x * s.x + p0.y * s.y + p0.z * s.z + p0.w < negR) continue;
-        if (p1.x * s.x + p1.y * s.y + p1.z * s.z + p1.w < negR) continue;
-        if (p2.x * s.x + p2.y * s.y + p2.z * s.z + p2.w < negR) continue;
-        if (p3.x * s.x + p3.y * s.y + p3.z * s.z + p3.w < negR) continue;
-        if (p4.x * s.x + p4.y * s.y + p4.z * s.z + p4.w < negR) continue;
-        if (p5.x * s.x + p5.y * s.y + p5.z * s.z + p5.w < negR) continue;
+    u32 vis = 0;
+    for (u32 i = 0; i < m_opaqueCount; ++i) {
+        const glm::vec4& s = spheres[i];
+        if (s.w < minRadius) continue;
+        if (!sphereInFrustum(s, frustumPlanes)) continue;
         dst[vis++] = cmds[i];
     }
-    m_visibleCounts[frameIndex][passSlot] = vis;
+    m_visShadow[frameIndex][cascadeIdx] = vis;
+    return vis;
 }
 
-void RanchWorld::drawIndirect(VkCommandBuffer cmd, u32 frameIndex, u32 passSlot) const {
-    const u32 count = (frameIndex < MAX_FRAMES && passSlot < PASS_COUNT) ? m_visibleCounts[frameIndex][passSlot] : 0u;
-    if (count == 0) return;
+void RanchWorld::cullMainCamera(u32 frameIndex, const glm::vec4 frustumPlanes[6]) noexcept {
+    if (m_drawCount == 0 || frameIndex >= MAX_FRAMES) return;
+    auto* base = static_cast<VkDrawIndexedIndirectCommand*>(m_indirectBuffers[frameIndex].mappedPtr);
+    const glm::vec4* spheres = m_worldSpheres.data();
+    const VkDrawIndexedIndirectCommand* cmds = m_allIndirectCmds.data();
+
+    auto cullRange = [&](u32 start, u32 count) -> u32 {
+        auto* dst = base + start;
+        u32 vis = 0;
+        const u32 end = start + count;
+        for (u32 i = start; i < end; ++i) {
+            if (sphereInFrustum(spheres[i], frustumPlanes)) {
+                dst[vis++] = cmds[i];
+            }
+        }
+        return vis;
+    };
+
+    m_visOpaque[frameIndex] = cullRange(0u, m_opaqueCount);
+    m_visCutout[frameIndex] = cullRange(m_opaqueCount, m_cutoutCount);
+    m_visGlass[frameIndex]  = cullRange(m_opaqueCount + m_cutoutCount, m_glassCount);
+}
+
+void RanchWorld::drawBucket(VkCommandBuffer cmd, u32 frameIndex, u32 cmdOffset, u32 count) const {
+    if (count == 0 || frameIndex >= MAX_FRAMES) return;
     const VkBuffer     vb     = m_megaVertexBuffer.buffer;
     const VkDeviceSize offset = 0;
-    const VkDeviceSize indOff = static_cast<VkDeviceSize>(passSlot) * m_drawCount * sizeof(VkDrawIndexedIndirectCommand);
+    const VkDeviceSize indOff = static_cast<VkDeviceSize>(cmdOffset) * sizeof(VkDrawIndexedIndirectCommand);
     vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &offset);
     vkCmdBindIndexBuffer(cmd, m_megaIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexedIndirect(cmd, m_indirectBuffers[frameIndex].buffer, indOff, count, sizeof(VkDrawIndexedIndirectCommand));
+}
+
+void RanchWorld::drawShadowCascade(VkCommandBuffer cmd, u32 frameIndex, u32 cascadeIdx) const {
+    if (frameIndex >= MAX_FRAMES || cascadeIdx >= SHADOW_CASCADES) return;
+    const u32 off = m_drawCount + cascadeIdx * m_opaqueCount;
+    drawBucket(cmd, frameIndex, off, m_visShadow[frameIndex][cascadeIdx]);
+}
+
+void RanchWorld::drawMainOpaque(VkCommandBuffer cmd, u32 frameIndex) const {
+    if (frameIndex >= MAX_FRAMES) return;
+    drawBucket(cmd, frameIndex, 0u, m_visOpaque[frameIndex]);
+}
+
+void RanchWorld::drawMainCutout(VkCommandBuffer cmd, u32 frameIndex) const {
+    if (frameIndex >= MAX_FRAMES) return;
+    drawBucket(cmd, frameIndex, m_opaqueCount, m_visCutout[frameIndex]);
+}
+
+void RanchWorld::drawMainGlass(VkCommandBuffer cmd, u32 frameIndex) const {
+    if (frameIndex >= MAX_FRAMES) return;
+    drawBucket(cmd, frameIndex, m_opaqueCount + m_cutoutCount, m_visGlass[frameIndex]);
 }
 
 void RanchWorld::shutdown(VulkanContext& vk) {
@@ -399,7 +498,10 @@ void RanchWorld::shutdown(VulkanContext& vk) {
     destroyGpuBuffer(alloc, m_megaVertexBuffer);
     m_allIndirectCmds.clear();
     m_worldSpheres.clear();
-    m_drawCount = 0;
+    m_drawCount   = 0;
+    m_opaqueCount = 0;
+    m_cutoutCount = 0;
+    m_glassCount  = 0;
 }
 
 } // namespace slime

@@ -19,7 +19,7 @@ bool createGpuBuffer(
     VulkanContext&     vk,
     VkDeviceSize       size,
     VkBufferUsageFlags usage,
-    bool               hostVisible,
+    BufferAccess       access,
     GpuBuffer&         outBuffer
 ) {
     outBuffer = {};
@@ -36,9 +36,15 @@ bool createGpuBuffer(
 
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = VMA_MEMORY_USAGE_AUTO;
-    if (hostVisible) {
+    const bool mapped = (access != BufferAccess::DeviceOnly);
+    if (access == BufferAccess::HostWrite) {
         allocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
                           VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        allocInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    } else if (access == BufferAccess::HostRead) {
+        allocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                          VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        allocInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     }
 
     VmaAllocationInfo outInfo{};
@@ -50,7 +56,7 @@ bool createGpuBuffer(
     }
 
     outBuffer.size      = size;
-    outBuffer.mappedPtr = hostVisible ? outInfo.pMappedData : nullptr;
+    outBuffer.mappedPtr = mapped ? outInfo.pMappedData : nullptr;
 
     if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0) {
         VkBufferDeviceAddressInfo addrInfo{};

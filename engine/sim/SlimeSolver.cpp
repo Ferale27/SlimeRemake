@@ -1,11 +1,16 @@
 #include "sim/SlimeECS.hpp"
 #include "core/Log.hpp"
 #include "gameplay/PlayerController.hpp"
+#include "physics/PhysicsWorld.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace slime {
 
@@ -148,7 +153,15 @@ void HeightGrid::sample(f32 x, f32 z, f32& outHeight, glm::vec3& outNormal) cons
 }
 
 f32 HeightGrid::sampleHeightOnly(f32 x, f32 z) const noexcept {
-    if (res < 2 || heights.empty()) return 0.0f;
+    u32 unusedCell = 0;
+    return sampleHeightWithCell(x, z, unusedCell);
+}
+
+f32 HeightGrid::sampleHeightWithCell(f32 x, f32 z, u32& outIdx00) const noexcept {
+    if (res < 2 || heights.empty()) {
+        outIdx00 = UINT32_MAX;
+        return 0.0f;
+    }
 
     const f32 u = std::clamp((x - minX) * invSpanX, 0.0f, maxCoord);
     const f32 v = std::clamp((z - minZ) * invSpanZ, 0.0f, maxCoord);
@@ -160,6 +173,7 @@ f32 HeightGrid::sampleHeightOnly(f32 x, f32 z) const noexcept {
 
     const u32 idx00 = iz0 * res + ix0;
     const u32 idx01 = idx00 + res;
+    outIdx00 = idx00;
 
     const f32* h = heights.data();
     const f32 h00 = h[idx00];
@@ -170,6 +184,14 @@ f32 HeightGrid::sampleHeightOnly(f32 x, f32 z) const noexcept {
     const f32 h0 = h00 + (h10 - h00) * fx;
     const f32 h1 = h01 + (h11 - h01) * fx;
     return h0 + (h1 - h0) * fz;
+}
+
+glm::vec3 HeightGrid::normalAtCell(u32 idx00) const noexcept {
+    if (idx00 == UINT32_MAX || normals.empty()) {
+        return {0.0f, 1.0f, 0.0f};
+    }
+    const u32 nIdx = idx00 * 3u;
+    return {normals[nIdx + 0], normals[nIdx + 1], normals[nIdx + 2]};
 }
 
 bool SlimeWorldSoA::init(ArenaAllocator& permArena) {
@@ -207,6 +229,11 @@ bool SlimeWorldSoA::init(ArenaAllocator& permArena) {
     scootDirX       = permArena.alloc<f32>(MAX_SLIMES, true);
     scootDirZ       = permArena.alloc<f32>(MAX_SLIMES, true);
     vacCooldown     = permArena.alloc<f32>(MAX_SLIMES, true);
+    vacAnchorX      = permArena.alloc<f32>(MAX_SLIMES, true);
+    vacAnchorY      = permArena.alloc<f32>(MAX_SLIMES, true);
+    vacAnchorZ      = permArena.alloc<f32>(MAX_SLIMES, true);
+    scaleAnim       = permArena.alloc<f32>(MAX_SLIMES, true);
+    vacScaleTimer   = permArena.alloc<f32>(MAX_SLIMES, true);
     rubPosX         = permArena.alloc<f32>(MAX_SLIMES, true);
     rubPosY         = permArena.alloc<f32>(MAX_SLIMES, true);
     rubPosZ         = permArena.alloc<f32>(MAX_SLIMES, true);
@@ -220,8 +247,8 @@ bool SlimeWorldSoA::init(ArenaAllocator& permArena) {
     moveMode        = permArena.alloc<u8>(MAX_SLIMES, true);
     isGrounded      = permArena.alloc<u8>(MAX_SLIMES, true);
     vacHeld         = permArena.alloc<u8>(MAX_SLIMES, true);
+    vacState        = permArena.alloc<u8>(MAX_SLIMES, true);
     typeId          = permArena.alloc<u8>(MAX_SLIMES, true);
-    exprId          = permArena.alloc<u8>(MAX_SLIMES, true);
     count           = 0;
 
     return posX && posY && posZ && velX && velY && velZ &&
@@ -230,15 +257,16 @@ bool SlimeWorldSoA::init(ArenaAllocator& permArena) {
            renderPosX && renderPosY && renderPosZ && renderQuatX && renderQuatY && renderQuatZ && renderQuatW &&
            radius && modeChangeTimer && nextJumpTimer && groundCheckTmr &&
            scootDirX && scootDirZ && vacCooldown &&
+           vacAnchorX && vacAnchorY && vacAnchorZ && scaleAnim && vacScaleTimer &&
            rubPosX && rubPosY && rubPosZ && rubVelX && rubVelY && rubVelZ &&
            rubOffX && rubOffY && rubOffZ && idlePhase &&
-           moveMode && isGrounded && vacHeld && typeId && exprId;
+           moveMode && isGrounded && vacHeld && vacState && typeId;
 }
 
 void SlimeWorldSoA::spawn(
     f32 x, f32 y, f32 z,
     f32 vx, f32 vy, f32 vz,
-    f32 r, u8 type, f32 /*initialSquash*/, f32 vacCd
+    f32 r, u8 type, f32 vacCd
 ) noexcept {
     if (count >= MAX_SLIMES) return;
     const u32 i = count++;
@@ -284,9 +312,14 @@ void SlimeWorldSoA::spawn(
     groundCheckTmr[i]  = fastHash01(i * 3266489917u + 7u) * SlimePhysicsConstants::GROUND_CHECK_INT;
 
     const f32 scAngle = fastHash01(i * 668265263u + 53u) * 6.2831853f;
-    scootDirX[i]   = std::cos(scAngle);
-    scootDirZ[i]   = std::sin(scAngle);
-    vacCooldown[i] = vacCd;
+    scootDirX[i]     = std::cos(scAngle);
+    scootDirZ[i]     = std::sin(scAngle);
+    vacCooldown[i]   = vacCd;
+    vacAnchorX[i]    = 0.0f;
+    vacAnchorY[i]    = 0.0f;
+    vacAnchorZ[i]    = 0.0f;
+    scaleAnim[i]     = 1.0f;
+    vacScaleTimer[i] = 0.0f;
 
     // Exact RubberBoneEffect.VertexRubber.Reset():
     //   restSag = -((gravity * 5.0 - damping) * 0.75) = -((0.2*5 - 0.75)*0.75) = -0.1875m
@@ -304,8 +337,8 @@ void SlimeWorldSoA::spawn(
 
     isGrounded[i] = 1u;
     vacHeld[i]    = 0u;
+    vacState[i]   = 0u;
     typeId[i]     = type;
-    exprId[i]     = 0u;
 }
 
 void SlimeWorldSoA::removeSwap(u32 idx) noexcept {
@@ -346,6 +379,11 @@ void SlimeWorldSoA::removeSwap(u32 idx) noexcept {
         scootDirX[idx]       = scootDirX[last];
         scootDirZ[idx]       = scootDirZ[last];
         vacCooldown[idx]     = vacCooldown[last];
+        vacAnchorX[idx]      = vacAnchorX[last];
+        vacAnchorY[idx]      = vacAnchorY[last];
+        vacAnchorZ[idx]      = vacAnchorZ[last];
+        scaleAnim[idx]       = scaleAnim[last];
+        vacScaleTimer[idx]   = vacScaleTimer[last];
         rubPosX[idx]         = rubPosX[last];
         rubPosY[idx]         = rubPosY[last];
         rubPosZ[idx]         = rubPosZ[last];
@@ -359,8 +397,8 @@ void SlimeWorldSoA::removeSwap(u32 idx) noexcept {
         moveMode[idx]        = moveMode[last];
         isGrounded[idx]      = isGrounded[last];
         vacHeld[idx]         = vacHeld[last];
+        vacState[idx]        = vacState[last];
         typeId[idx]          = typeId[last];
-        exprId[idx]          = exprId[last];
     }
     --count;
 }
@@ -443,39 +481,162 @@ void SlimeSolver::runParallel(u32 count, const std::function<void(u32 begin, u32
 }
 
 void SlimeSolver::step(
-    SlimeWorldSoA&    world,
-    ArenaAllocator&   scratchArena,
-    const HeightGrid& ground,
-    PlayerController& player,
-    f32               dt,
-    const glm::vec3&  courtyardCenter
+    SlimeWorldSoA&      world,
+    ArenaAllocator&     scratchArena,
+    const HeightGrid&   ground,
+    PlayerController&   player,
+    f32                 dt,
+    const glm::vec3&    courtyardCenter,
+    const PhysicsWorld* physics
 ) {
     using C = SlimePhysicsConstants;
+    namespace P = PlayerConstants;
 
     const f32 clampedDt = std::min(dt, C::MAX_ALLOWED_DT);
 
+    // Camera / vacOrigin basis (1:1 SimplePlayer -> FPSCamera -> vac shape)
+    const glm::vec3 nozzle    = player.vacNozzlePosition();
+    const glm::vec3 camFwd    = player.forwardDir();
+    const glm::vec3 camRight  = player.rightDir();
+    const glm::vec3 camUp     = player.upDir();
+    const glm::vec3 playerVel = player.velocity();
+    const glm::vec3 eyePos    = player.eyePosition();
+
+    // Exact WeaponVacuum::EnsureNotShootingIntoRock(startPos, ray, objRad, ref vel)
+    auto ensureNotShootingIntoRock = [&](glm::vec3& startCenter, const glm::vec3& rayOrig, const glm::vec3& rayDir, f32 objRad, glm::vec3& vel) {
+        if (!physics) return;
+        constexpr f32 backDist = 0.5f;
+        const glm::vec3 castOrig = rayOrig - rayDir * backDist;
+        const glm::vec3 toStart  = startCenter - castOrig;
+        const f32 castLen = std::sqrt(toStart.x * toStart.x + toStart.y * toStart.y + toStart.z * toStart.z);
+        glm::vec3 hitPt{0.0f}, hitN{0.0f};
+        if (castLen > 1e-4f && physics->raycastStatic(castOrig, rayDir, castLen, hitPt, hitN)) {
+            startCenter = hitPt - rayDir * objRad;
+            const f32 vn = vel.x * hitN.x + vel.y * hitN.y + vel.z * hitN.z;
+            vel -= hitN * vn;
+        }
+    };
+
+    // Exact 6-capsule vacRegion overlap test from level3 SimplePlayer -> vac shape
+    // Capsules sit at (-0.10, 0, -0.05) in vac shape space, along camFwd.
+    const glm::vec3 coneOrigin = nozzle - camRight * 0.10f - camUp * 0.05f;
+    struct VacCap { f32 z0; f32 z1; f32 r; };
+    static constexpr VacCap kVacCapsules[6] = {
+        {  0.26f,  2.46f, 0.40f }, // Capsule6: c=1.36, h=3.0, r=0.40
+        {  2.28f,  3.58f, 0.60f }, // Capsule5: c=2.93, h=2.5, r=0.60
+        {  4.23f,  5.43f, 0.90f }, // Capsule4: c=4.83, h=3.0, r=0.90
+        {  5.75f,  8.25f, 1.25f }, // Capsule3: c=7.00, h=5.0, r=1.25
+        {  9.10f, 10.60f, 1.75f }, // Capsule2: c=9.85, h=5.0, r=1.75
+        { 11.65f, 13.15f, 2.25f }, // Capsule1: c=12.40, h=6.0, r=2.25
+    };
+    auto isInVacRegion = [&](f32 cx, f32 cy, f32 cz, f32 slimeR) noexcept -> bool {
+        const f32 rx = cx - coneOrigin.x;
+        const f32 ry = cy - coneOrigin.y;
+        const f32 rz = cz - coneOrigin.z;
+        const f32 tz = rx * camFwd.x + ry * camFwd.y + rz * camFwd.z;
+        if (tz < -0.5f || tz > 16.0f) return false;
+        const f32 px = rx - camFwd.x * tz;
+        const f32 py = ry - camFwd.y * tz;
+        const f32 pz = rz - camFwd.z * tz;
+        const f32 perpSq = px * px + py * py + pz * pz;
+        if (perpSq > 9.0f) return false; // fast reject (> 3.0m lateral)
+        for (const auto& cap : kVacCapsules) {
+            const f32 clampedZ = std::clamp(tz, cap.z0, cap.z1);
+            const f32 dz = tz - clampedZ;
+            const f32 sumR = cap.r + slimeR;
+            if (perpSq + dz * dz <= sumR * sumR) return true;
+        }
+        return false;
+    };
+
+    // Helper: release a captive/held slime (exact Vacuumable::release() -> PreventCaptureFor(1.0f))
+    auto releaseSlime = [&](u32 idx) noexcept {
+        if (world.vacState[idx] != 0u) {
+            world.vacCooldown[idx] = P::VAC_RELEASE_DELAY;
+            world.vacState[idx]    = 0u;
+            world.vacHeld[idx]     = 0u;
+            world.scaleAnim[idx]   = 1.0f;
+            world.vacScaleTimer[idx] = 0.0f;
+        }
+    };
+
+    // Find currently held slime (if any, vacState == 3)
+    u32 heldIdx = UINT32_MAX;
+    for (u32 i = 0; i < world.count; ++i) {
+        if (world.vacState[i] == 3u) {
+            heldIdx = i;
+            break;
+        }
+    }
+
     // ------------------------------------------------------------------
-    // 1. Player Vacpack Shoot & AirBurst requests
+    // 1. Player Vacpack ExpelHeld / ExpelAmmo / AirBurst (1:1 WeaponVacuum)
     // ------------------------------------------------------------------
     {
-        u8 shootType = 0;
-        glm::vec3 shootOrigin{0.0f};
-        glm::vec3 shootDir{0.0f, 0.0f, 1.0f};
-        if (player.consumeShootRequest(shootType, shootOrigin, shootDir)) {
-            world.spawn(
-                shootOrigin.x, shootOrigin.y - 0.5f, shootOrigin.z,
-                shootDir.x * PlayerConstants::VAC_EJECT_SPEED,
-                shootDir.y * PlayerConstants::VAC_EJECT_SPEED + 2.0f,
-                shootDir.z * PlayerConstants::VAC_EJECT_SPEED,
-                C::RADIUS, shootType, 0.0f, 1.0f
-            );
+        if (heldIdx != UINT32_MAX) {
+            glm::vec3 shootOrigin{0.0f}, shootDir{0.0f, 0.0f, 1.0f};
+            if (player.consumeShootHeldRequest(shootOrigin, shootDir)) {
+                const f32 r = world.radius[heldIdx];
+                glm::vec3 startCenter = shootOrigin;
+                glm::vec3 vel = shootDir * P::VAC_EJECT_SPEED + playerVel;
+                ensureNotShootingIntoRock(startCenter, shootOrigin, shootDir, r, vel);
+
+                world.posX[heldIdx]        = startCenter.x;
+                world.posY[heldIdx]        = startCenter.y - r;
+                world.posZ[heldIdx]        = startCenter.z;
+                world.prevPosX[heldIdx]    = world.posX[heldIdx];
+                world.prevPosY[heldIdx]    = world.posY[heldIdx];
+                world.prevPosZ[heldIdx]    = world.posZ[heldIdx];
+                world.velX[heldIdx]        = vel.x;
+                world.velY[heldIdx]        = vel.y;
+                world.velZ[heldIdx]        = vel.z;
+                world.vacState[heldIdx]    = 0u;
+                world.vacHeld[heldIdx]     = 0u;
+                world.vacCooldown[heldIdx] = P::VAC_RELEASE_DELAY;
+                world.isGrounded[heldIdx]  = 0u;
+                heldIdx = UINT32_MAX;
+            }
+        } else {
+            u8 shootType = 0;
+            glm::vec3 shootOrigin{0.0f}, shootDir{0.0f, 0.0f, 1.0f};
+            if (player.consumeShootRequest(shootType, shootOrigin, shootDir)) {
+                const f32 r = C::RADIUS;
+                const f32 downOffset = (shootDir.y < 0.0f) ? (-0.5f * shootDir.y) : 0.0f;
+                glm::vec3 startCenter = shootOrigin + shootDir * (r * 0.2f + downOffset);
+                glm::vec3 vel = shootDir * P::VAC_EJECT_SPEED + playerVel;
+                ensureNotShootingIntoRock(startCenter, shootOrigin, shootDir, r, vel);
+
+                const u32 spawnedIdx = world.count;
+                world.spawn(
+                    startCenter.x, startCenter.y - r, startCenter.z,
+                    vel.x, vel.y, vel.z,
+                    r, shootType, 0.35f
+                );
+                if (spawnedIdx < world.count) {
+                    // Exact WeaponVacuum.Expel: LookAt player + DOScale from 0.2 -> 1.0 in 0.1s
+                    const f32 lookYaw = fastAtan2(-shootDir.x, -shootDir.z);
+                    const f32 hy = lookYaw * 0.5f;
+                    world.quatX[spawnedIdx]      = 0.0f;
+                    world.quatY[spawnedIdx]      = std::sin(hy);
+                    world.quatZ[spawnedIdx]      = 0.0f;
+                    world.quatW[spawnedIdx]      = std::cos(hy);
+                    world.prevQuatX[spawnedIdx]  = world.quatX[spawnedIdx];
+                    world.prevQuatY[spawnedIdx]  = world.quatY[spawnedIdx];
+                    world.prevQuatZ[spawnedIdx]  = world.quatZ[spawnedIdx];
+                    world.prevQuatW[spawnedIdx]  = world.quatW[spawnedIdx];
+                    world.isGrounded[spawnedIdx] = 0u;
+                    world.scaleAnim[spawnedIdx]  = P::VAC_SHOOT_SCALE_FACTOR;
+                    world.vacScaleTimer[spawnedIdx] = P::VAC_SHOOT_SCALE_UP_TIME;
+                }
+            }
         }
 
-        glm::vec3 burstOrigin{0.0f};
-        glm::vec3 burstDir{0.0f, 0.0f, 1.0f};
+        // Exact WeaponVacuum::AirBurst() + PhysicsUtil::SoftExplosionForce(1200 * mass, vacOrigin, 20, body)
+        glm::vec3 burstOrigin{0.0f}, burstDir{0.0f, 0.0f, 1.0f};
         if (player.consumeAirBurstRequest(burstOrigin, burstDir)) {
-            const f32 maxR2 = PlayerConstants::VAC_AIRBURST_RADIUS * PlayerConstants::VAC_AIRBURST_RADIUS;
+            const f32 maxR2 = P::VAC_AIRBURST_RADIUS * P::VAC_AIRBURST_RADIUS;
             for (u32 i = 0; i < world.count; ++i) {
+                releaseSlime(i);
                 const f32 dx = world.posX[i] - burstOrigin.x;
                 const f32 dy = (world.posY[i] + world.radius[i]) - burstOrigin.y;
                 const f32 dz = world.posZ[i] - burstOrigin.z;
@@ -487,59 +648,199 @@ void SlimeSolver::step(
                     const f32 ny  = dy * inv;
                     const f32 nz  = dz * inv;
                     if (nx * burstDir.x + ny * burstDir.y + nz * burstDir.z > 0.0f) {
-                        const f32 falloff = 1.0f - (d / PlayerConstants::VAC_AIRBURST_RADIUS);
-                        const f32 imp     = (PlayerConstants::VAC_AIRBURST_POWER * 0.015f) * falloff;
-                        world.velX[i] += nx * imp;
-                        world.velY[i] += (ny + 0.45f) * imp;
-                        world.velZ[i] += nz * imp;
+                        const f32 falloff = 1.0f - (std::max(2.0f, d) / P::VAC_AIRBURST_RADIUS);
+                        const f32 dv      = (P::VAC_AIRBURST_POWER * C::FIXED_DT) * falloff * falloff;
+                        world.velX[i] += nx * dv;
+                        world.velY[i] += ny * dv;
+                        world.velZ[i] += nz * dv;
+                        world.isGrounded[i] = 0u;
                     }
                 }
             }
+            heldIdx = UINT32_MAX;
         }
     }
 
     if (world.count == 0) return;
 
     // ------------------------------------------------------------------
-    // 2. Vacpack Suction (runs at frame rate for responsive feel)
+    // 2. 1:1 WeaponVacuum Suction, VacJoint Retraction, Consume & Hold
     // ------------------------------------------------------------------
-    std::memset(world.exprId, 0, world.count * sizeof(u8));
-    std::memset(world.vacHeld, 0, world.count * sizeof(u8));
-
     if (player.vacMode() == VacMode::Vac) {
-        const glm::vec3 nozzle   = player.vacNozzlePosition();
-        const glm::vec3 camFwd   = player.forwardDir();
-        const f32       maxVac2  = PlayerConstants::VAC_MAX_DIST * PlayerConstants::VAC_MAX_DIST;
-        const f32       capDist2 = PlayerConstants::VAC_CAPTURE_DIST * PlayerConstants::VAC_CAPTURE_DIST;
+        const glm::vec3 prevNozzle = player.prevVacNozzlePosition();
+        const bool hasPrevNozzle   = player.hasPrevVacNozzle();
 
-        for (u32 i = 0; i < world.count; ) {
-            if (world.vacCooldown[i] <= 0.0f) {
-                const f32 dx = world.posX[i] - nozzle.x;
-                const f32 dy = (world.posY[i] + world.radius[i]) - nozzle.y;
-                const f32 dz = world.posZ[i] - nozzle.z;
-                const f32 d2 = dx * dx + dy * dy + dz * dz;
-
-                if (d2 < capDist2) {
-                    if (player.tryAddAmmo(world.typeId[i])) {
-                        world.removeSwap(i);
-                        continue;
-                    }
-                } else if (d2 < maxVac2) {
-                    const f32 d      = std::sqrt(d2);
-                    const f32 inv    = 1.0f / d;
-                    const f32 dotFwd = (dx * camFwd.x + dy * camFwd.y + dz * camFwd.z) * inv;
-                    if (dotFwd > 0.84f) {
-                        const f32 tNorm = 1.0f - (d / PlayerConstants::VAC_MAX_DIST);
-                        const f32 pull  = (PlayerConstants::VAC_MIN_SPRING + tNorm * PlayerConstants::VAC_MAX_SPRING) * 2.2f * clampedDt;
-                        world.velX[i]  += (-dx * inv) * pull;
-                        world.velY[i]  += (-dy * inv) * pull + (-C::GRAVITY_Y) * clampedDt * 0.85f;
-                        world.velZ[i]  += (-dz * inv) * pull;
-                        world.vacHeld[i] = 1u;
-                        world.exprId[i]  = 1u;
-                    }
+        if (heldIdx != UINT32_MAX) {
+            // Exact WeaponVacuum::UpdateHeld() — hold 1 slime at LockPos (1.0m ahead), release others
+            for (u32 i = 0; i < world.count; ++i) {
+                if (i != heldIdx && world.vacState[i] != 0u) {
+                    releaseSlime(i);
                 }
             }
-            ++i;
+            const f32 r = world.radius[heldIdx];
+            const glm::vec3 lockPos = nozzle + camFwd * P::VAC_LOCK_DIST;
+            world.posX[heldIdx]     = lockPos.x;
+            world.posY[heldIdx]     = lockPos.y - r;
+            world.posZ[heldIdx]     = lockPos.z;
+            world.prevPosX[heldIdx] = world.posX[heldIdx];
+            world.prevPosY[heldIdx] = world.posY[heldIdx];
+            world.prevPosZ[heldIdx] = world.posZ[heldIdx];
+            world.velX[heldIdx]     = playerVel.x;
+            world.velY[heldIdx]     = playerVel.y;
+            world.velZ[heldIdx]     = playerVel.z;
+            world.angVelX[heldIdx]  = 0.0f;
+            world.angVelY[heldIdx]  = 0.0f;
+            world.angVelZ[heldIdx]  = 0.0f;
+            world.vacHeld[heldIdx]  = 1u;
+            world.isGrounded[heldIdx] = 0u;
+            // Face towards player (LateUpdate LookAt heldFaceTowards)
+            const f32 lookYaw = fastAtan2(eyePos.x - lockPos.x, eyePos.z - lockPos.z);
+            const f32 hy = lookYaw * 0.5f;
+            world.quatX[heldIdx]     = 0.0f;
+            world.quatY[heldIdx]     = std::sin(hy);
+            world.quatZ[heldIdx]     = 0.0f;
+            world.quatW[heldIdx]     = std::cos(hy);
+            world.prevQuatX[heldIdx] = world.quatX[heldIdx];
+            world.prevQuatY[heldIdx] = world.quatY[heldIdx];
+            world.prevQuatZ[heldIdx] = world.quatZ[heldIdx];
+            world.prevQuatW[heldIdx] = world.quatW[heldIdx];
+        } else {
+            // Exact WeaponVacuum::Consume() + ConsumeExistingJointed() + StartConsuming()
+            for (u32 i = 0; i < world.count; ) {
+                const f32 r  = world.radius[i];
+                const f32 cx = world.posX[i];
+                const f32 cy = world.posY[i] + r;
+                const f32 cz = world.posZ[i];
+                u8 st = world.vacState[i];
+
+                // State 2: Consuming (0.2s scale-down 1.0 -> 0.1 into nozzle before TryConsume)
+                if (st == 2u) {
+                    world.vacScaleTimer[i] -= clampedDt;
+                    const f32 tRem = std::max(0.0f, world.vacScaleTimer[i]);
+                    const f32 frac = tRem / P::VAC_CONSUME_SCALE_DOWN_TIME;
+                    world.scaleAnim[i] = P::VAC_CONSUME_SCALE_FACTOR + (1.0f - P::VAC_CONSUME_SCALE_FACTOR) * frac;
+
+                    // Pull smoothly right into the nozzle center while shrinking
+                    const f32 pullAlpha = std::min(1.0f, clampedDt * 18.0f);
+                    world.posX[i]     = cx + (nozzle.x - cx) * pullAlpha;
+                    world.posY[i]     = (cy + (nozzle.y - cy) * pullAlpha) - r;
+                    world.posZ[i]     = cz + (nozzle.z - cz) * pullAlpha;
+                    world.prevPosX[i] = world.posX[i];
+                    world.prevPosY[i] = world.posY[i];
+                    world.prevPosZ[i] = world.posZ[i];
+                    world.velX[i] = playerVel.x;
+                    world.velY[i] = playerVel.y;
+                    world.velZ[i] = playerVel.z;
+                    world.vacHeld[i] = 1u;
+
+                    if (world.vacScaleTimer[i] <= 0.0f) {
+                        if (player.tryAddAmmo(world.typeId[i])) {
+                            world.removeSwap(i);
+                            continue;
+                        } else {
+                            // Slots filled mid-animation: release cleanly
+                            releaseSlime(i);
+                        }
+                    }
+                    ++i;
+                    continue;
+                }
+
+                // State 0: Free -> check 6-capsule vacRegion + vacCooldown + LOS raycast
+                if (st == 0u && world.vacCooldown[i] <= 0.0f && isInVacRegion(cx, cy, cz, r)) {
+                    const f32 dx = cx - nozzle.x;
+                    const f32 dy = cy - nozzle.y;
+                    const f32 dz = cz - nozzle.z;
+                    const f32 d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 <= P::VAC_MAX_DIST * P::VAC_MAX_DIST) {
+                        bool blocked = false;
+                        if (physics && d2 > 0.25f) {
+                            const f32 d = std::sqrt(d2);
+                            const f32 invD = 1.0f / d;
+                            glm::vec3 hitPt{0.0f}, hitN{0.0f};
+                            if (physics->raycastStatic(nozzle, {dx * invD, dy * invD, dz * invD}, std::max(0.0f, d - r), hitPt, hitN)) {
+                                blocked = true;
+                            }
+                        }
+                        if (!blocked) {
+                            // Exact WeaponVacuum::CreateJoint() — store anchor in vacOrigin local basis
+                            world.vacAnchorX[i] = dx * camRight.x + dy * camRight.y + dz * camRight.z;
+                            world.vacAnchorY[i] = dx * camUp.x    + dy * camUp.y    + dz * camUp.z;
+                            world.vacAnchorZ[i] = dx * camFwd.x   + dy * camFwd.y   + dz * camFwd.z;
+                            world.vacState[i]   = 1u;
+                            world.vacHeld[i]    = 1u;
+                            st = 1u;
+                        }
+                    }
+                }
+
+                // State 1: Captive -> exact 1:1 WeaponVacuum::ConsumeExistingJointed()
+                if (st == 1u) {
+                    const f32 ax = world.vacAnchorX[i];
+                    const f32 ay = world.vacAnchorY[i];
+                    const f32 az = world.vacAnchorZ[i];
+                    const f32 anchorDist = std::sqrt(ax * ax + ay * ay + az * az);
+
+                    f32 playerMoved = 0.0f;
+                    if (hasPrevNozzle) {
+                        const f32 awx = nozzle.x + camRight.x * ax + camUp.x * ay + camFwd.x * az;
+                        const f32 awy = nozzle.y + camRight.y * ax + camUp.y * ay + camFwd.y * az;
+                        const f32 awz = nozzle.z + camRight.z * ax + camUp.z * ay + camFwd.z * az;
+                        const f32 pdx = awx - prevNozzle.x;
+                        const f32 pdy = awy - prevNozzle.y;
+                        const f32 pdz = awz - prevNozzle.z;
+                        playerMoved = std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz) - anchorDist;
+                    }
+
+                    const f32 frac       = std::clamp(anchorDist / P::VAC_MAX_DIST, 0.0f, 1.0f);
+                    const f32 jointSpeed = P::VAC_MAX_JOINT_SPEED + (P::VAC_MIN_JOINT_SPEED - P::VAC_MAX_JOINT_SPEED) * frac;
+                    const f32 newDist    = std::max(0.0f, anchorDist - jointSpeed * clampedDt - playerMoved);
+                    if (anchorDist > 1e-5f) {
+                        const f32 s = newDist / anchorDist;
+                        world.vacAnchorX[i] = ax * s;
+                        world.vacAnchorY[i] = ay * s;
+                        world.vacAnchorZ[i] = az * s;
+                    }
+
+                    world.vacHeld[i] = 1u;
+
+                    // Check captureDist (1.0m from vacOrigin)
+                    const f32 dx = cx - nozzle.x;
+                    const f32 dy = cy - nozzle.y;
+                    const f32 dz = cz - nozzle.z;
+                    const f32 d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 < P::VAC_CAPTURE_DIST * P::VAC_CAPTURE_DIST) {
+                        if (player.hasAmmoSpace(world.typeId[i])) {
+                            // StartConsuming: 0.2s scale-down 1.0 -> 0.1
+                            world.vacState[i]      = 2u;
+                            world.vacScaleTimer[i] = P::VAC_CONSUME_SCALE_DOWN_TIME;
+                        } else if (heldIdx == UINT32_MAX) {
+                            // Full ammo slots -> hold slime on LockPos (1:1 WeaponVacuum hold)
+                            world.vacState[i] = 3u;
+                            heldIdx = i;
+                        }
+                    } else if (d2 > (P::VAC_MAX_DIST + 2.0f) * (P::VAC_MAX_DIST + 2.0f)) {
+                        releaseSlime(i);
+                    }
+                }
+                ++i;
+            }
+        }
+    } else {
+        // Exact WeaponVacuum::ClearVac() — release all captive/held/consuming slimes
+        for (u32 i = 0; i < world.count; ++i) {
+            if (world.vacState[i] != 0u) {
+                releaseSlime(i);
+            }
+        }
+    }
+
+    // Update shoot scale-up tween (0.2 -> 1.0 over 0.1s) for free slimes
+    for (u32 i = 0; i < world.count; ++i) {
+        if (world.vacState[i] == 0u && world.vacScaleTimer[i] > 0.0f) {
+            world.vacScaleTimer[i] = std::max(0.0f, world.vacScaleTimer[i] - clampedDt);
+            const f32 frac = 1.0f - (world.vacScaleTimer[i] / P::VAC_SHOOT_SCALE_UP_TIME);
+            world.scaleAnim[i] = P::VAC_SHOOT_SCALE_FACTOR + (1.0f - P::VAC_SHOOT_SCALE_FACTOR) * frac;
         }
     }
 
@@ -572,19 +873,10 @@ void SlimeSolver::step(
         m_fixedTime  += fdt;
         ++m_rngStep;
 
-        // Snapshot previous fixed-step transforms for smooth display-rate interpolation
-        std::memcpy(world.prevPosX,  world.posX,  n * sizeof(f32));
-        std::memcpy(world.prevPosY,  world.posY,  n * sizeof(f32));
-        std::memcpy(world.prevPosZ,  world.posZ,  n * sizeof(f32));
-        std::memcpy(world.prevQuatX, world.quatX, n * sizeof(f32));
-        std::memcpy(world.prevQuatY, world.quatY, n * sizeof(f32));
-        std::memcpy(world.prevQuatZ, world.quatZ, n * sizeof(f32));
-        std::memcpy(world.prevQuatW, world.quatW, n * sizeof(f32));
-
         const f32 scootCycle = std::sin(m_fixedTime * TWO_PI) + 1.0f; // Exact SlimeRandomMove.ScootCycleSpeed()
         const u32 stepSeed   = m_rngStep * 2654435761u;
 
-        // Pass 3a: Parallel 3D RigidBody + KeepUpright + SlimeRandomMove + Ground Contact
+        // Pass 3a: Parallel prev-snapshot + 3D RigidBody + KeepUpright + SlimeRandomMove + Ground Contact
         runParallel(n, [&](u32 begin, u32 end) {
             for (u32 i = begin; i < end; ++i) {
                 f32 px = world.posX[i];
@@ -602,10 +894,77 @@ void SlimeSolver::step(
                 f32 wz = world.angVelZ[i];
                 const f32 r = world.radius[i];
 
+                // Snapshot previous fixed-step transforms in parallel while already in registers
+                world.prevPosX[i]  = px;
+                world.prevPosY[i]  = py;
+                world.prevPosZ[i]  = pz;
+                world.prevQuatX[i] = qx;
+                world.prevQuatY[i] = qy;
+                world.prevQuatZ[i] = qz;
+                world.prevQuatW[i] = qw;
+
                 world.vacCooldown[i] = std::max(0.0f, world.vacCooldown[i] - fdt);
 
+                const u8 vState = world.vacState[i];
+                if (vState >= 2u) {
+                    // Consuming (2) or Held on LockPos (3): kinematically driven by Vacpack
+                    continue;
+                }
+
                 // 1) Gravity + Linear & Angular Drag (Unity PhysX)
-                vy += C::GRAVITY_Y * fdt;
+                //    Exact Vacuumable::SetCaptive(): useGravity = false while captive in VacJoint!
+                if (vState == 0u) {
+                    vy += C::GRAVITY_Y * fdt;
+                } else {
+                    // Exact 1:1 PhysX SpringJoint (level3 VacJoint: spring=50..200, damper=20, tol=0.025, breakForce=150)
+                    // Pure 1D radial spring-damper along u = normalize(anchorWorld - slimeCenter), zero artificial tangential damping.
+                    const f32 ax = world.vacAnchorX[i];
+                    const f32 ay = world.vacAnchorY[i];
+                    const f32 az = world.vacAnchorZ[i];
+                    const f32 anchorDist = std::sqrt(ax * ax + ay * ay + az * az);
+                    const f32 frac       = std::clamp(anchorDist / P::VAC_MAX_DIST, 0.0f, 1.0f);
+                    const f32 springK    = P::VAC_MAX_SPRING + (P::VAC_MIN_SPRING - P::VAC_MAX_SPRING) * frac;
+                    const f32 damperC    = P::VAC_SPRING_DAMPER;
+
+                    const f32 awx = nozzle.x + camRight.x * ax + camUp.x * ay + camFwd.x * az;
+                    const f32 awy = nozzle.y + camRight.y * ax + camUp.y * ay + camFwd.y * az;
+                    const f32 awz = nozzle.z + camRight.z * ax + camUp.z * ay + camFwd.z * az;
+
+                    const f32 dx = awx - px;
+                    const f32 dy = awy - (py + r);
+                    const f32 dz = awz - pz;
+                    const f32 dLenSq = dx * dx + dy * dy + dz * dz;
+
+                    if (dLenSq > P::VAC_JOINT_TOLERANCE * P::VAC_JOINT_TOLERANCE) {
+                        const f32 dLen   = std::sqrt(dLenSq);
+                        const f32 invD   = 1.0f / dLen;
+                        const f32 ux     = dx * invD;
+                        const f32 uy     = dy * invD;
+                        const f32 uz     = dz * invD;
+                        const f32 rvRad  = (playerVel.x - vx) * ux + (playerVel.y - vy) * uy + (playerVel.z - vz) * uz;
+                        const f32 stretch = dLen - P::VAC_JOINT_TOLERANCE;
+
+                        // Implicit 1D radial spring-damper (exact PhysX PxDistanceJoint)
+                        const f32 denom     = C::MASS + fdt * damperC + fdt * fdt * springK;
+                        const f32 dvRad     = (fdt * springK * stretch + fdt * damperC * rvRad) / denom;
+                        const f32 effForce  = std::abs(dvRad * C::MASS / fdt);
+
+                        if (effForce > P::VAC_JOINT_BREAK_FORCE) {
+                            // Exact VacJointBreaker::OnJointBreak() -> release() + vel *= 0.5f
+                            world.vacState[i]    = 0u;
+                            world.vacHeld[i]     = 0u;
+                            world.vacCooldown[i] = P::VAC_RELEASE_DELAY;
+                            vx *= P::VAC_FLING_REDUCTION;
+                            vy *= P::VAC_FLING_REDUCTION;
+                            vz *= P::VAC_FLING_REDUCTION;
+                        } else {
+                            vx += ux * dvRad;
+                            vy += uy * dvRad;
+                            vz += uz * dvRad;
+                        }
+                    }
+                }
+
                 vx *= linDragFactor;
                 vy *= linDragFactor;
                 vz *= linDragFactor;
@@ -627,19 +986,40 @@ void SlimeSolver::step(
                 wx += (-predUp.z) * upTorqueScale;
                 wz += ( predUp.x) * upTorqueScale;
 
-                // 3) Ground check every 0.25s (SlimeSubbehaviourPlexer: distToGround = 1.3 * r)
-                f32 groundY = 0.0f;
-                glm::vec3 groundN{0.0f, 1.0f, 0.0f};
-                ground.sample(px, pz, groundY, groundN);
+                // 2b) WeaponVacuum::RotateTowards(heldFaceTowards, facingSpeed = 10.0) while captive
+                if (vState == 1u) {
+                    const f32 tdx = eyePos.x - px;
+                    const f32 tdy = eyePos.y - (py + r);
+                    const f32 tdz = eyePos.z - pz;
+                    const f32 td2 = tdx * tdx + tdy * tdy + tdz * tdz;
+                    if (td2 > 1e-4f) {
+                        const f32 invTd = 1.0f / std::sqrt(td2);
+                        const glm::vec3 dirToEye{tdx * invTd, tdy * invTd, tdz * invTd};
+                        glm::vec3 predFwd = bodyFwd;
+                        if (wMag > 1e-5f) {
+                            const f32 invW = 1.0f / wMag;
+                            predFwd = rotateAroundAxis(bodyFwd, {wx * invW, wy * invW, wz * invW}, wMag / P::VAC_FACING_SPEED);
+                        }
+                        const f32 faceScale = (P::VAC_FACING_SPEED * P::VAC_FACING_SPEED * 0.05f) * invInertia * fdt;
+                        wx += (predFwd.y * dirToEye.z - predFwd.z * dirToEye.y) * faceScale;
+                        wy += (predFwd.z * dirToEye.x - predFwd.x * dirToEye.z) * faceScale;
+                        wz += (predFwd.x * dirToEye.y - predFwd.y * dirToEye.x) * faceScale;
+                    }
+                }
 
+                // 3) Ground check (SlimeSubbehaviourPlexer: distToGround = 1.3 * r, never stay grounded while rising!)
+                const f32 gYPre = ground.sampleHeightOnly(px, pz);
+                const f32 distAbovePre = py - gYPre;
                 f32 gTmr = world.groundCheckTmr[i] - fdt;
-                if (gTmr <= 0.0f) {
+                if (distAbovePre > (C::GROUNDING_FACTOR - 1.0f) * r || vy > 1.2f) {
+                    world.isGrounded[i] = 0u;
+                } else if (gTmr <= 0.0f) {
                     gTmr = C::GROUND_CHECK_INT;
-                    world.isGrounded[i] = ((py - groundY) <= (C::GROUNDING_FACTOR - 1.0f) * r) ? 1u : 0u;
+                    world.isGrounded[i] = 1u;
                 }
                 world.groundCheckTmr[i] = gTmr;
 
-                // 4) SlimeRandomMove.Action() — 1:1 IL
+                // 4) SlimeRandomMove.Action() — 1:1 IL (with safe horizontal scoot projection & anti-launch)
                 world.modeChangeTimer[i] -= fdt;
                 world.nextJumpTimer[i]   -= fdt;
 
@@ -668,9 +1048,10 @@ void SlimeSolver::step(
                             vy += C::VERTICAL_FACTOR * (halfJ + fastHash01(sj ^ 0x85ebca6bu) * halfJ);
                             vz += (fastHash01(sj ^ 0xc2b2ae35u) * 2.0f - 1.0f) * halfJ;
                             world.nextJumpTimer[i] = C::TIME_BETWEEN_JUMPS;
+                            world.isGrounded[i]    = 0u;
                         }
                     } else if (mode == 1u) {
-                        // Mode.SCOOT: RotateTowards(scootDir, 1, 1) + AddForce(150) + AddForceAtPosition(270, bottom)
+                        // Mode.SCOOT: RotateTowards(scootDir, 1, 1) + rhythmic 1 Hz scoot along horizontal forward
                         const glm::vec3 scootDir{world.scootDirX[i], 0.0f, world.scootDirZ[i]};
                         glm::vec3 predFwd = bodyFwd;
                         if (wMag > 1e-5f) {
@@ -683,22 +1064,38 @@ void SlimeSolver::step(
                         wy += (predFwd.z * scootDir.x - predFwd.x * scootDir.z) * rotScale;
                         wz += (predFwd.x * scootDir.y - predFwd.y * scootDir.x) * rotScale;
 
-                        // Forward thrust: F_com = 150 * m * fdt * scootCycle, F_bot = 270 * m * fdt * scootCycle
-                        const f32 dvTotal = (150.0f * C::SCOOT_SPEED_FACTOR + 270.0f) * fdt * fdt * scootCycle;
-                        vx += bodyFwd.x * dvTotal;
-                        vy += bodyFwd.y * dvTotal;
-                        vz += bodyFwd.z * dvTotal;
+                        // Project forward onto horizontal ground plane so a pitched slime NEVER rockets upward!
+                        f32 fxH = bodyFwd.x;
+                        f32 fzH = bodyFwd.z;
+                        const f32 fH2 = fxH * fxH + fzH * fzH;
+                        if (fH2 > 1e-4f) {
+                            const f32 invFH = 1.0f / std::sqrt(fH2);
+                            fxH *= invFH;
+                            fzH *= invFH;
+                        } else {
+                            fxH = scootDir.x;
+                            fzH = scootDir.z;
+                        }
+
+                        // Authentic rhythmic inchworm scoot: cap horizontal speed so scoot pauses cleanly on troughs
+                        const f32 fwdSpeed = vx * fxH + vz * fzH;
+                        if (fwdSpeed < 2.6f) {
+                            const f32 dvTotal = (150.0f * C::SCOOT_SPEED_FACTOR + 270.0f) * fdt * fdt * scootCycle * 0.85f;
+                            vx += fxH * dvTotal;
+                            vz += fzH * dvTotal;
+                        }
 
                         // Rocking torque from F_bot applied at bottom (0, -r, 0): cross((0, -r, 0), F_bot)
                         const f32 fBotMag  = 270.0f * C::MASS * fdt * scootCycle;
                         const f32 fBotScl  = fBotMag * invInertia * fdt;
-                        // cross((0, -r, 0), bodyFwd) = (-r * bodyFwd.z, 0, +r * bodyFwd.x)
-                        wx += (-r * bodyFwd.z) * fBotScl;
-                        wz += ( r * bodyFwd.x) * fBotScl;
+                        wx += (-r * fzH) * fBotScl;
+                        wz += ( r * fxH) * fBotScl;
                     }
                 }
 
                 // 5) Integrate 3D Position & Unit Quaternion
+                const f32 prevPx = px;
+                const f32 prevPz = pz;
                 px += vx * fdt;
                 py += vy * fdt;
                 pz += vz * fdt;
@@ -717,10 +1114,52 @@ void SlimeSolver::step(
                     qx = 0.0f; qy = 0.0f; qz = 0.0f; qw = 1.0f;
                 }
 
-                // 6) PhysX SphereCollider Ground Contact (e = 0.30 if -vn > 2.0, rolling Coulomb friction mu = 0.8)
-                const f32 gYPost = ground.sampleHeightOnly(px, pz);
+                // 6) PhysX SphereCollider Ground & Wall Contact (NEVER teleport vertically across walls/steps!)
+                u32 gCellIdx = UINT32_MAX;
+                f32 gYPost = ground.sampleHeightWithCell(px, pz, gCellIdx);
+                constexpr f32 MAX_STEP_UP = 0.35f;
+                if (gYPost > py + MAX_STEP_UP) {
+                    // Hit a vertical step/wall/ledge -> bounce horizontally instead of shooting upward!
+                    const f32 hxP = ground.sampleHeightOnly(px + 0.45f, pz);
+                    const f32 hxM = ground.sampleHeightOnly(px - 0.45f, pz);
+                    const f32 hzP = ground.sampleHeightOnly(px, pz + 0.45f);
+                    const f32 hzM = ground.sampleHeightOnly(px, pz - 0.45f);
+                    f32 wnx = -(hxP - hxM);
+                    f32 wnz = -(hzP - hzM);
+                    const f32 wnLen = std::sqrt(wnx * wnx + wnz * wnz);
+                    if (wnLen > 1e-4f) {
+                        wnx /= wnLen;
+                        wnz /= wnLen;
+                    } else {
+                        const f32 dxB = prevPx - px;
+                        const f32 dzB = prevPz - pz;
+                        const f32 dBLen = std::sqrt(dxB * dxB + dzB * dzB);
+                        if (dBLen > 1e-5f) { wnx = dxB / dBLen; wnz = dzB / dBLen; }
+                        else               { wnx = 0.0f; wnz = 1.0f; }
+                    }
+                    px = prevPx;
+                    pz = prevPz;
+                    const f32 vWall = vx * wnx + vz * wnz;
+                    if (vWall < 0.0f) {
+                        const f32 eWall = (-vWall > C::BOUNCE_THRESHOLD) ? C::BOUNCINESS_GROUND : 0.0f;
+                        vx -= (1.0f + eWall) * vWall * wnx;
+                        vz -= (1.0f + eWall) * vWall * wnz;
+                    }
+                    world.scootDirX[i] = wnx;
+                    world.scootDirZ[i] = wnz;
+                    gYPost = ground.sampleHeightWithCell(px, pz, gCellIdx);
+                }
+
                 if (py <= gYPost) {
                     py = gYPost;
+                    glm::vec3 groundN = ground.normalAtCell(gCellIdx);
+                    // Clamp slope normal to walkable cone so noisy border cells never launch slimes sideways
+                    if (groundN.y < 0.75f) {
+                        const f32 gx = groundN.x * 0.5f;
+                        const f32 gz = groundN.z * 0.5f;
+                        const f32 invNL = 1.0f / std::sqrt(gx * gx + 1.0f + gz * gz);
+                        groundN = {gx * invNL, invNL, gz * invNL};
+                    }
                     const f32 nx = groundN.x, ny = groundN.y, nz = groundN.z;
                     const f32 vn = vx * nx + vy * ny + vz * nz;
                     f32 jn = C::MASS * (-C::GRAVITY_Y) * fdt;
@@ -759,6 +1198,11 @@ void SlimeSolver::step(
                         wy += (rcz * jtx - rcx * jtz) * invInertia;
                         wz += (rcx * jty - rcy * jtx) * invInertia;
                     }
+                    // Subtle viscous ground rolling damping when resting/scooting
+                    if (vy <= 0.15f) {
+                        vx *= 0.94f;
+                        vz *= 0.94f;
+                    }
                 }
 
                 // 7) Courtyard perimeter containment
@@ -781,10 +1225,10 @@ void SlimeSolver::step(
                     world.scootDirZ[i] = -bnz;
                 }
 
-                // Clamp extreme angular velocity for numerical stability
+                // Unity PhysX defaultMaxAngularSpeed = 7.0 rad/s
                 const f32 wSqPost = wx * wx + wy * wy + wz * wz;
-                if (wSqPost > 400.0f) {
-                    const f32 s = 20.0f / std::sqrt(wSqPost);
+                if (wSqPost > 49.0f) {
+                    const f32 s = 7.0f / std::sqrt(wSqPost);
                     wx *= s; wy *= s; wz *= s;
                 }
 
@@ -804,22 +1248,26 @@ void SlimeSolver::step(
             }
         });
 
-        // Pass 3b: L1-Cache Contiguous 2D-Row Spatial Grid Slime-vs-Slime Collisions (e = 0.60 above 2 m/s)
+        // Pass 3b: L1-Cache Contiguous 2D-Row Spatial Grid Slime-vs-Slime Collisions (AVX2 8-wide broad-phase + e=0.60)
         if (n >= 2u) {
             scratchArena.reset();
             u32* cellCount = scratchArena.alloc<u32>(GRID_CELLS, true);
             u32* cellStart = scratchArena.alloc<u32>(GRID_CELLS + 1u, false);
             u32* cellWrite = scratchArena.alloc<u32>(GRID_CELLS, false);
             u32* cellOf    = scratchArena.alloc<u32>(n, false);
+            u8*  cellXOf   = scratchArena.alloc<u8>(n, false);
+            u8*  cellZOf   = scratchArena.alloc<u8>(n, false);
 
-            f32* sPosX = scratchArena.alloc<f32>(n, false);
-            f32* sPosY = scratchArena.alloc<f32>(n, false);
-            f32* sPosZ = scratchArena.alloc<f32>(n, false);
-            f32* sVelX = scratchArena.alloc<f32>(n, false);
-            f32* sVelY = scratchArena.alloc<f32>(n, false);
-            f32* sVelZ = scratchArena.alloc<f32>(n, false);
-            f32* sRad  = scratchArena.alloc<f32>(n, false);
-            u32* sOrig = scratchArena.alloc<u32>(n, false);
+            f32* sPosX  = scratchArena.alloc<f32>(n, false);
+            f32* sPosY  = scratchArena.alloc<f32>(n, false);
+            f32* sPosZ  = scratchArena.alloc<f32>(n, false);
+            f32* sVelX  = scratchArena.alloc<f32>(n, false);
+            f32* sVelY  = scratchArena.alloc<f32>(n, false);
+            f32* sVelZ  = scratchArena.alloc<f32>(n, false);
+            f32* sRad   = scratchArena.alloc<f32>(n, false);
+            u32* sOrig  = scratchArena.alloc<u32>(n, false);
+            u8*  sCellX = scratchArena.alloc<u8>(n, false);
+            u8*  sCellZ = scratchArena.alloc<u8>(n, false);
 
             constexpr f32 invCell  = 1.0f / CELL_SIZE;
             constexpr f32 halfSpan = static_cast<f32>(GRID_DIM) * 0.5f * CELL_SIZE;
@@ -827,10 +1275,12 @@ void SlimeSolver::step(
             const f32     originZ  = courtyardCenter.z - halfSpan;
 
             for (u32 i = 0; i < n; ++i) {
-                const i32 cx = std::clamp(static_cast<i32>((world.posX[i] - originX) * invCell), 0, static_cast<i32>(GRID_DIM - 1u));
-                const i32 cz = std::clamp(static_cast<i32>((world.posZ[i] - originZ) * invCell), 0, static_cast<i32>(GRID_DIM - 1u));
-                const u32 c  = static_cast<u32>(cz) * GRID_DIM + static_cast<u32>(cx);
-                cellOf[i] = c;
+                const u32 cx = static_cast<u32>(std::clamp(static_cast<i32>((world.posX[i] - originX) * invCell), 0, static_cast<i32>(GRID_DIM - 1u)));
+                const u32 cz = static_cast<u32>(std::clamp(static_cast<i32>((world.posZ[i] - originZ) * invCell), 0, static_cast<i32>(GRID_DIM - 1u)));
+                const u32 c  = cz * GRID_DIM + cx;
+                cellOf[i]  = c;
+                cellXOf[i] = static_cast<u8>(cx);
+                cellZOf[i] = static_cast<u8>(cz);
                 ++cellCount[c];
             }
 
@@ -845,18 +1295,21 @@ void SlimeSolver::step(
             for (u32 i = 0; i < n; ++i) {
                 const u32 dst = cellWrite[cellOf[i]]++;
                 const f32 r   = world.radius[i];
-                sPosX[dst] = world.posX[i];
-                sPosY[dst] = world.posY[i] + r; // sphere center Y
-                sPosZ[dst] = world.posZ[i];
-                sVelX[dst] = world.velX[i];
-                sVelY[dst] = world.velY[i];
-                sVelZ[dst] = world.velZ[i];
-                sRad[dst]  = r;
-                sOrig[dst] = i;
+                sPosX[dst]  = world.posX[i];
+                sPosY[dst]  = world.posY[i] + r; // sphere center Y
+                sPosZ[dst]  = world.posZ[i];
+                sVelX[dst]  = world.velX[i];
+                sVelY[dst]  = world.velY[i];
+                sVelZ[dst]  = world.velZ[i];
+                sRad[dst]   = r;
+                sOrig[dst]  = i;
+                sCellX[dst] = cellXOf[i];
+                sCellZ[dst] = cellZOf[i];
             }
 
             runParallel(n, [&](u32 begin, u32 end) {
                 for (u32 s = begin; s < end; ++s) {
+                    if (world.vacState[sOrig[s]] >= 2u) continue;
                     const f32 px = sPosX[s];
                     const f32 py = sPosY[s];
                     const f32 pz = sPosZ[s];
@@ -865,9 +1318,8 @@ void SlimeSolver::step(
                     const f32 vz = sVelZ[s];
                     const f32 ri = sRad[s];
 
-                    const u32 cell  = cellOf[sOrig[s]];
-                    const i32 cx    = static_cast<i32>(cell % GRID_DIM);
-                    const i32 cz    = static_cast<i32>(cell / GRID_DIM);
+                    const i32 cx    = static_cast<i32>(sCellX[s]);
+                    const i32 cz    = static_cast<i32>(sCellZ[s]);
                     const u32 cxMin = static_cast<u32>(std::max(cx - 1, 0));
                     const u32 cxMax = static_cast<u32>(std::min(cx + 1, static_cast<i32>(GRID_DIM - 1u)));
                     const i32 czMin = std::max(cz - 1, 0);
@@ -875,50 +1327,104 @@ void SlimeSolver::step(
 
                     f32 dpX = 0.0f, dpY = 0.0f, dpZ = 0.0f;
                     f32 dvX = 0.0f, dvY = 0.0f, dvZ = 0.0f;
+                    u32 hitCount = 0u;
+
+                    auto resolvePair = [&](u32 j) {
+                        const f32 rx      = sPosX[j] - px;
+                        const f32 ry      = sPosY[j] - py;
+                        const f32 rzD     = sPosZ[j] - pz;
+                        const f32 minDist = ri + sRad[j];
+                        const f32 d2      = rx * rx + ry * ry + rzD * rzD;
+                        if (d2 < minDist * minDist && d2 > 1e-6f) {
+                            const f32 d   = std::sqrt(d2);
+                            const f32 inv = 1.0f / d;
+                            const f32 nx  = rx * inv;
+                            const f32 ny  = ry * inv;
+                            const f32 nz  = rzD * inv;
+                            const f32 pen = (minDist - d) * 0.5f;
+
+                            ++hitCount;
+                            dpX -= nx * pen;
+                            dpY -= ny * pen;
+                            dpZ -= nz * pen;
+
+                            const f32 vn = (sVelX[j] - vx) * nx + (sVelY[j] - vy) * ny + (sVelZ[j] - vz) * nz;
+                            if (vn < 0.0f) {
+                                // PhysicMaterial 'Slime' vs 'Slime': bounciness = 0.60 above 2 m/s
+                                const f32 e   = (-vn > C::BOUNCE_THRESHOLD) ? C::BOUNCINESS_SLIME : 0.0f;
+                                const f32 imp = -(1.0f + e) * 0.5f * vn;
+                                dvX -= nx * imp;
+                                dvY -= ny * imp;
+                                dvZ -= nz * imp;
+                            }
+                        }
+                    };
+
+#if defined(__AVX2__)
+                    const __m256 vPx  = _mm256_set1_ps(px);
+                    const __m256 vPy  = _mm256_set1_ps(py);
+                    const __m256 vPz  = _mm256_set1_ps(pz);
+                    const __m256 vRi  = _mm256_set1_ps(ri);
+                    const __m256 vEps = _mm256_set1_ps(1e-6f);
+#endif
 
                     for (i32 rz = czMin; rz <= czMax; ++rz) {
                         const u32 rowBase = static_cast<u32>(rz) * GRID_DIM;
                         const u32 jBegin  = cellStart[rowBase + cxMin];
                         const u32 jEnd    = cellStart[rowBase + cxMax + 1u];
 
-                        for (u32 j = jBegin; j < jEnd; ++j) {
-                            if (j == s) continue;
-                            const f32 rx = sPosX[j] - px;
-                            const f32 ry = sPosY[j] - py;
-                            const f32 rzD = sPosZ[j] - pz;
-                            const f32 minDist = ri + sRad[j];
-                            const f32 d2 = rx * rx + ry * ry + rzD * rzD;
-
-                            if (d2 < minDist * minDist && d2 > 1e-6f) {
-                                const f32 d   = std::sqrt(d2);
-                                const f32 inv = 1.0f / d;
-                                const f32 nx  = rx * inv;
-                                const f32 ny  = ry * inv;
-                                const f32 nz  = rzD * inv;
-                                const f32 pen = (minDist - d) * 0.5f;
-
-                                dpX -= nx * pen;
-                                dpY -= ny * pen;
-                                dpZ -= nz * pen;
-
-                                const f32 vn = (sVelX[j] - vx) * nx + (sVelY[j] - vy) * ny + (sVelZ[j] - vz) * nz;
-                                if (vn < 0.0f) {
-                                    // PhysicMaterial 'Slime' vs 'Slime': bounciness = 0.60 above 2 m/s
-                                    const f32 e   = (-vn > C::BOUNCE_THRESHOLD) ? C::BOUNCINESS_SLIME : 0.0f;
-                                    const f32 imp = -(1.0f + e) * 0.5f * vn;
-                                    dvX -= nx * imp;
-                                    dvY -= ny * imp;
-                                    dvZ -= nz * imp;
-                                }
+                        u32 j = jBegin;
+#if defined(__AVX2__)
+                        for (; j + 8u <= jEnd; j += 8u) {
+                            const __m256 rx    = _mm256_sub_ps(_mm256_loadu_ps(sPosX + j), vPx);
+                            const __m256 ry    = _mm256_sub_ps(_mm256_loadu_ps(sPosY + j), vPy);
+                            const __m256 rzV   = _mm256_sub_ps(_mm256_loadu_ps(sPosZ + j), vPz);
+                            const __m256 d2    = _mm256_fmadd_ps(rx, rx, _mm256_fmadd_ps(ry, ry, _mm256_mul_ps(rzV, rzV)));
+                            const __m256 minD  = _mm256_add_ps(vRi, _mm256_loadu_ps(sRad + j));
+                            const __m256 minD2 = _mm256_mul_ps(minD, minD);
+                            const __m256 hit   = _mm256_and_ps(
+                                _mm256_cmp_ps(d2, minD2, _CMP_LT_OQ),
+                                _mm256_cmp_ps(d2, vEps,  _CMP_GT_OQ)
+                            );
+                            u32 mask = static_cast<u32>(_mm256_movemask_ps(hit));
+                            while (mask != 0u) {
+                                const u32 lane = static_cast<u32>(std::countr_zero(mask));
+                                mask &= (mask - 1u);
+                                const u32 jj = j + lane;
+                                if (jj != s) resolvePair(jj);
                             }
+                        }
+#endif
+                        for (; j < jEnd; ++j) {
+                            if (j != s) resolvePair(j);
                         }
                     }
 
-                    if (dpX != 0.0f || dpY != 0.0f || dpZ != 0.0f) {
+                    if (hitCount > 0u) {
+                        // Relaxed Jacobi averaging prevents multi-contact pileup explosions & upward rockets!
+                        const f32 invHits = 1.0f / static_cast<f32>(hitCount);
+                        dpX *= invHits;
+                        dpY  = std::clamp(dpY * invHits, -0.20f, 0.20f);
+                        dpZ *= invHits;
+                        dvX *= invHits;
+                        dvY  = std::clamp(dvY * invHits, -3.5f, 3.5f);
+                        dvZ *= invHits;
+
                         const u32 orig = sOrig[s];
-                        world.posX[orig] += dpX;
-                        world.posY[orig] += dpY;
-                        world.posZ[orig] += dpZ;
+                        f32 newX = world.posX[orig] + dpX;
+                        f32 newY = world.posY[orig] + dpY;
+                        f32 newZ = world.posZ[orig] + dpZ;
+                        const f32 gAtNew = ground.sampleHeightOnly(newX, newZ);
+                        if (gAtNew > newY + 0.35f) {
+                            // Never let a neighbor shove a slime up onto a steep wall/ledge
+                            newX = world.posX[orig];
+                            newZ = world.posZ[orig];
+                        } else if (newY < gAtNew) {
+                            newY = gAtNew;
+                        }
+                        world.posX[orig]  = newX;
+                        world.posY[orig]  = newY;
+                        world.posZ[orig]  = newZ;
                         world.velX[orig] += dvX;
                         world.velY[orig] += dvY;
                         world.velZ[orig] += dvZ;

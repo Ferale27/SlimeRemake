@@ -11,18 +11,20 @@ struct ShadowUniforms {
 [[vk::binding(9, 1)]] Texture2DArray<float>          gShadowMap;
 [[vk::binding(10, 1)]] SamplerComparisonState        gShadowSampler;
 
-static const float2 VOGEL_8[8] = {
-    float2( 0.2500f,  0.0000f),
-    float2(-0.3193f,  0.2923f),
-    float2( 0.0491f, -0.5569f),
-    float2( 0.4535f,  0.4810f),
-    float2(-0.7453f, -0.0846f),
-    float2( 0.5629f, -0.6087f),
-    float2(-0.0725f,  0.8965f),
-    float2(-0.5786f, -0.7745f),
+static const float2 VOGEL_4[4] = {
+    float2( 0.3536f,  0.0000f),
+    float2(-0.4515f,  0.4137f),
+    float2( 0.0692f, -0.7875f),
+    float2( 0.5690f,  0.7425f),
 };
 
-float sampleCascadeVogel8(uint cascade, float3 worldPos, float3 worldNrm, float cosA, float sinA) {
+float hashWorld3(float3 p) {
+    p = frac(p * 0.1031f);
+    p += dot(p, p.yzx + 33.33f);
+    return frac((p.x + p.y) * p.z);
+}
+
+float sampleCascadeTiered(uint cascade, float3 worldPos, float3 worldNrm, float cosA, float sinA) {
     float cascadeBiasScale = (cascade == 0u) ? 1.0f : ((cascade == 1u) ? 2.2f : 4.5f);
     float3 biasedPos = worldPos + worldNrm * (gShadow.shadowParams.y * cascadeBiasScale);
 
@@ -35,18 +37,24 @@ float sampleCascadeVogel8(uint cascade, float3 worldPos, float3 worldNrm, float 
         return 1.0f;
     }
 
-    float radius = ((cascade == 0u) ? 1.55f : ((cascade == 1u) ? 1.25f : 1.05f)) / max(gShadow.cascadeSplits.w, 1.0f);
+    // Cascade 2 (55..150m): 1-tap hardware 2x2 PCF is plenty smooth at distant texel scale
+    if (cascade >= 2u) {
+        return gShadowMap.SampleCmpLevelZero(gShadowSampler, float3(uv, float(cascade)), depth);
+    }
+
+    // Cascades 0-1: rotated 4-tap Vogel disk with hardware 2x2 PCF (16 effective depth texels)
+    float radius = ((cascade == 0u) ? 1.50f : 1.20f) / max(gShadow.cascadeSplits.w, 1.0f);
     float sum = 0.0f;
     [unroll]
-    for (uint i = 0u; i < 8u; ++i) {
-        float2 p = VOGEL_8[i];
+    for (uint i = 0u; i < 4u; ++i) {
+        float2 p = VOGEL_4[i];
         float2 o = float2(p.x * cosA - p.y * sinA, p.x * sinA + p.y * cosA) * radius;
         sum += gShadowMap.SampleCmpLevelZero(gShadowSampler, float3(uv + o, float(cascade)), depth);
     }
-    return sum * 0.125f;
+    return sum * 0.25f;
 }
 
-// Samples 3-cascade CSM with rotated 8-tap Vogel Disk PCF + smooth cascade blending + far fade.
+// Samples 3-cascade CSM with distance-tiered PCF (rotated 4-tap Vogel in C0/C1, 1-tap HW 2x2 in C2) + smooth cascade blending + far fade.
 // Returns 1.0 when fully lit, 0.0 when fully in shadow.
 float sampleCsmShadow(float3 worldPos, float3 worldNrm, float viewDist) {
     if (gShadow.shadowParams.x <= 0.001f || viewDist >= gShadow.cascadeSplits.z) {
@@ -60,27 +68,28 @@ float sampleCsmShadow(float3 worldPos, float3 worldNrm, float viewDist) {
         cascade = 1u;
     }
 
-    // World-stable per-fragment rotation angle to break up any PCF grid pattern smoothly
-    float hashVal = frac(sin(dot(worldPos.xz * 7.13f + worldPos.y * 3.71f, float2(12.9898f, 78.233f))) * 43758.5453f);
-    float angle   = hashVal * 6.2831853f;
-    float sinA, cosA;
-    sincos(angle, sinA, cosA);
+    float sinA = 0.0f, cosA = 1.0f;
+    if (cascade < 2u) {
+        // World-stable cheap frac hash (zero sin() in hash!) to break up PCF grid smoothly
+        float angle = hashWorld3(worldPos * 7.13f) * 6.2831853f;
+        sincos(angle, sinA, cosA);
+    }
 
-    float shadow = sampleCascadeVogel8(cascade, worldPos, worldNrm, cosA, sinA);
+    float shadow = sampleCascadeTiered(cascade, worldPos, worldNrm, cosA, sinA);
 
     // Smooth cascade blending across the last 15% of cascades 0 and 1
     if (cascade == 0u) {
         float blendStart = gShadow.cascadeSplits.x * 0.85f;
         if (viewDist > blendStart) {
             float t = saturate((viewDist - blendStart) / max(gShadow.cascadeSplits.x - blendStart, 0.01f));
-            float nextS = sampleCascadeVogel8(1u, worldPos, worldNrm, cosA, sinA);
+            float nextS = sampleCascadeTiered(1u, worldPos, worldNrm, cosA, sinA);
             shadow = lerp(shadow, nextS, t);
         }
     } else if (cascade == 1u) {
         float blendStart = gShadow.cascadeSplits.y * 0.85f;
         if (viewDist > blendStart) {
             float t = saturate((viewDist - blendStart) / max(gShadow.cascadeSplits.y - blendStart, 0.01f));
-            float nextS = sampleCascadeVogel8(2u, worldPos, worldNrm, cosA, sinA);
+            float nextS = sampleCascadeTiered(2u, worldPos, worldNrm, cosA, sinA);
             shadow = lerp(shadow, nextS, t);
         }
     }

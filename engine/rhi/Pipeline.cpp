@@ -192,7 +192,15 @@ bool createGraphicsPipeline(
         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 
-    if (desc.blendMode == BlendMode::PremultipliedAlpha) {
+    if (desc.blendMode == BlendMode::AlphaBlend) {
+        colorBlendAtt.blendEnable         = VK_TRUE;
+        colorBlendAtt.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        colorBlendAtt.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        colorBlendAtt.colorBlendOp        = VK_BLEND_OP_ADD;
+        colorBlendAtt.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAtt.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        colorBlendAtt.alphaBlendOp        = VK_BLEND_OP_ADD;
+    } else if (desc.blendMode == BlendMode::PremultipliedAlpha) {
         colorBlendAtt.blendEnable         = VK_TRUE;
         colorBlendAtt.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         colorBlendAtt.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;

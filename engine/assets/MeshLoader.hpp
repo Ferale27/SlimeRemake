@@ -45,6 +45,16 @@ struct GpuMesh {
     [[nodiscard]] bool valid() const noexcept { return vertexBuffer.valid() && indexBuffer.valid(); }
 };
 
+[[nodiscard]] bool readSmeshCpu(
+    const std::filesystem::path& smeshPath,
+    std::vector<CookedVertex>&   outVertices,
+    std::vector<u32>&            outIndices,
+    std::vector<CookedSubmesh>&  outSubmeshes,
+    u32*                         outAttrFlags = nullptr,
+    glm::vec3*                   outAabbMin   = nullptr,
+    glm::vec3*                   outAabbMax   = nullptr
+);
+
 [[nodiscard]] bool loadCookedMesh(
     VulkanContext&               vk,
     const std::filesystem::path& smeshPath,

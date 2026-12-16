@@ -106,12 +106,13 @@ int main(int argc, char** argv) {
             return 1;
         }
     } else {
-        if (!ranchScene.init(vk, phase1Root, ranchRoot, shadersDir, initialSlimes)) {
+        const bool startMouseLook = (!smokeTest && cliScreenshot.empty());
+        if (!ranchScene.init(vk, phase1Root, ranchRoot, shadersDir, initialSlimes, startMouseLook)) {
             vk.shutdown();
             window.shutdown();
             return 1;
         }
-        if (!smokeTest && cliScreenshot.empty()) {
+        if (startMouseLook) {
             window.setRelativeMouseMode(true);
         }
     }
@@ -155,8 +156,14 @@ int main(int argc, char** argv) {
             shotPtr  = &shotPath;
         }
 
+        if (!vk.prepareSwapchain(window)) {
+            continue;
+        }
         if (!phase2Viewer) {
-            (void)ranchScene.ensurePostSize(vk, vk.swapchainExtent());
+            if (!ranchScene.ensurePostSize(vk, vk.swapchainExtent())) {
+                renderOk = false;
+                break;
+            }
         }
 
         if (!vk.drawFrame(
@@ -173,7 +180,8 @@ int main(int argc, char** argv) {
                     if (!phase2Viewer) {
                         ranchScene.renderShadowPass(vk, cmd, frameIdx, extent);
                     }
-                })) {
+                },
+                /*useSwapchainDepth=*/phase2Viewer)) {
             renderOk = false;
             break;
         }

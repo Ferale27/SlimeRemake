@@ -36,6 +36,15 @@ public:
     [[nodiscard]] glm::vec3 playerFeetPosition() const;
     [[nodiscard]] glm::vec3 playerEyePosition() const;
 
+    // Raycast against static world geometry (terrain/walls/boxes) for Vacpack EnsureNotShootingIntoRock & LOS.
+    [[nodiscard]] bool raycastStatic(
+        const glm::vec3& origin,
+        const glm::vec3& dir,
+        f32              maxDist,
+        glm::vec3&       outHitPoint,
+        glm::vec3&       outHitNormal
+    ) const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;

@@ -29,11 +29,15 @@ public:
     [[nodiscard]] bool init(VulkanContext& vk);
     void shutdown(VulkanContext& vk);
 
+    void beginBatch() noexcept { m_batching = true; }
+    [[nodiscard]] bool flushBatch(VulkanContext& vk);
+
     [[nodiscard]] u32 loadTexture(
         VulkanContext&               vk,
         const std::filesystem::path& path,
         bool                         generateMipmaps      = true,
-        f32                          alphaCoverageCutoff  = 0.0f
+        f32                          alphaCoverageCutoff  = 0.0f,
+        bool                         preferR8             = false
     );
     [[nodiscard]] u32 whiteTextureIndex() const noexcept { return m_whiteTexIndex; }
     [[nodiscard]] u32 blackTextureIndex() const noexcept { return m_blackTexIndex; }
@@ -51,9 +55,12 @@ private:
     VkSampler             m_samplerClamp  = VK_NULL_HANDLE;
 
     std::vector<GpuTexture>              m_textures;
+    std::vector<StagedTextureUpload>     m_pendingUploads;
     std::unordered_map<std::string, u32> m_pathCache;
     u32                                  m_whiteTexIndex = 0;
     u32                                  m_blackTexIndex = 1;
+    bool                                 m_batching      = false;
+    u32                                  m_batchR8Count  = 0;
 };
 
 } // namespace slime

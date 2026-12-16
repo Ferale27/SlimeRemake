@@ -20,6 +20,40 @@ namespace slime {
 
 class Window;
 
+// Shared Vulkan 1.3 Synchronization2 image barrier builder (eliminates boilerplate across RHI/Scene)
+[[nodiscard]] inline VkImageMemoryBarrier2 makeImageBarrier(
+    VkImage               image,
+    VkImageAspectFlags    aspect,
+    VkImageLayout         oldLayout,
+    VkImageLayout         newLayout,
+    VkPipelineStageFlags2 srcStage,
+    VkAccessFlags2        srcAccess,
+    VkPipelineStageFlags2 dstStage,
+    VkAccessFlags2        dstAccess,
+    u32                   baseMip    = 0,
+    u32                   levelCount = 1,
+    u32                   baseLayer  = 0,
+    u32                   layerCount = 1
+) noexcept {
+    VkImageMemoryBarrier2 b{};
+    b.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    b.srcStageMask                    = srcStage;
+    b.srcAccessMask                   = srcAccess;
+    b.dstStageMask                    = dstStage;
+    b.dstAccessMask                   = dstAccess;
+    b.oldLayout                       = oldLayout;
+    b.newLayout                       = newLayout;
+    b.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+    b.image                           = image;
+    b.subresourceRange.aspectMask     = aspect;
+    b.subresourceRange.baseMipLevel   = baseMip;
+    b.subresourceRange.levelCount     = levelCount;
+    b.subresourceRange.baseArrayLayer = baseLayer;
+    b.subresourceRange.layerCount     = layerCount;
+    return b;
+}
+
 class VulkanContext {
 public:
     static constexpr u32      MAX_FRAMES_IN_FLIGHT = 2;
@@ -49,20 +83,25 @@ public:
 
     void waitIdle() const;
 
+    // Processes pending window resize before offscreen targets (e.g. PostProcess) query swapchainExtent().
+    [[nodiscard]] bool prepareSwapchain(Window& window);
+
     [[nodiscard]] bool drawFrame(
         Window&                      window,
         const RenderCallback&        renderCallback,
         const std::filesystem::path* screenshotOutPath = nullptr,
-        const RenderCallback&        prePassCallback   = {}
+        const RenderCallback&        prePassCallback   = {},
+        bool                         useSwapchainDepth = true
     );
 
     [[nodiscard]] bool immediateSubmit(const std::function<void(VkCommandBuffer)>& recordFn);
 
-    [[nodiscard]] VkDevice     device() const noexcept { return m_device; }
-    [[nodiscard]] VmaAllocator allocator() const noexcept { return m_allocator; }
-    [[nodiscard]] VkFormat     swapchainFormat() const noexcept { return m_swapchain.format(); }
-    [[nodiscard]] VkExtent2D   swapchainExtent() const noexcept { return m_swapchain.extent(); }
-    [[nodiscard]] VkFormat     depthFormat() const noexcept { return DEPTH_FORMAT; }
+    [[nodiscard]] VkPhysicalDevice physicalDevice() const noexcept { return m_physicalDevice; }
+    [[nodiscard]] VkDevice         device() const noexcept { return m_device; }
+    [[nodiscard]] VmaAllocator     allocator() const noexcept { return m_allocator; }
+    [[nodiscard]] VkFormat         swapchainFormat() const noexcept { return m_swapchain.format(); }
+    [[nodiscard]] VkExtent2D       swapchainExtent() const noexcept { return m_swapchain.extent(); }
+    [[nodiscard]] VkFormat         depthFormat() const noexcept { return DEPTH_FORMAT; }
 
     [[nodiscard]] u32 validationErrorCount() const noexcept {
         return m_validationErrors.load(std::memory_order_relaxed);

@@ -27,7 +27,7 @@ float PSMain(FSIn input) : SV_Target0 {
     float  sum    = 0.0f;
     float  wSum   = 0.0f;
 
-    // Fast 3x3 depth-aware cross-bilateral filter (precomputed spatial weights, rational depth falloff, zero exp()!)
+    // Fast 3x3 depth-aware cross-bilateral filter (center tap reuses zC, rational depth falloff, zero exp()!)
     static const float kSpatial[3] = {1.0f, 0.72f, 0.52f};
     [unroll]
     for (int y = -1; y <= 1; ++y) {
@@ -35,8 +35,12 @@ float PSMain(FSIn input) : SV_Target0 {
         for (int x = -1; x <= 1; ++x) {
             float2 suv = input.uv + float2(float(x), float(y)) * tx;
             float  ao  = gAoRaw.SampleLevel(gLinearClamp, suv, 0.0f).r;
-            float  zS  = linearizeDepth(gDepth.SampleLevel(gLinearClamp, suv, 0.0f).r);
-
+            if (x == 0 && y == 0) {
+                sum  += ao;
+                wSum += 1.0f;
+                continue;
+            }
+            float zS       = linearizeDepth(gDepth.SampleLevel(gLinearClamp, suv, 0.0f).r);
             float spatialW = kSpatial[abs(x) + abs(y)];
             float dz       = abs(zS - zC) * depthK;
             float depthW   = rcp(1.0f + dz * dz);

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace slime {
 
@@ -40,7 +41,7 @@ bool BindlessHeap::init(VulkanContext& vk) {
         return false;
     }
 
-    // 2. Bindless DescriptorSetLayout (binding 0 = 2 samplers, binding 1 = 256 sampled images)
+    // 2. Bindless DescriptorSetLayout (binding 0 = 2 samplers, binding 1 = 1024 sampled images)
     std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
     bindings[0].binding         = 0;
     bindings[0].descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLER;
@@ -153,14 +154,37 @@ u32 BindlessHeap::registerTexture(VkDevice device, GpuTexture&& tex) {
     return index;
 }
 
+bool BindlessHeap::flushBatch(VulkanContext& vk) {
+    m_batching = false;
+    if (m_pendingUploads.empty()) {
+        m_batchR8Count = 0;
+        return true;
+    }
+    const usize count = m_pendingUploads.size();
+    const u32   r8Cnt = m_batchR8Count;
+    m_batchR8Count    = 0;
+    const bool ok     = flushTextureUploads(vk, m_pendingUploads);
+    if (ok) {
+        log::info("BindlessHeap batched upload complete: {} textures ({} R8_UNORM grayscale, {} RGBA8_UNORM) in 1 GPU submit",
+                  count, r8Cnt, count - r8Cnt);
+    }
+    return ok;
+}
+
 u32 BindlessHeap::loadTexture(
     VulkanContext&               vk,
     const std::filesystem::path& path,
     bool                         generateMipmaps,
-    f32                          alphaCoverageCutoff
+    f32                          alphaCoverageCutoff,
+    bool                         preferR8
 ) {
-    const std::string key = path.lexically_normal().string() + (generateMipmaps ? "|mip" : "|nomip")
-                            + (alphaCoverageCutoff > 0.0f ? "|acov" : "");
+    const i32 cutoffQ = (alphaCoverageCutoff > 0.0f)
+        ? static_cast<i32>(std::lround(std::clamp(alphaCoverageCutoff, 0.0f, 1.0f) * 1000.0f))
+        : 0;
+    const std::string key = path.lexically_normal().string()
+        + (generateMipmaps ? "|mip" : "|nomip")
+        + (cutoffQ > 0 ? ("|acov" + std::to_string(cutoffQ)) : "")
+        + (preferR8 ? "|r8" : "");
     if (auto it = m_pathCache.find(key); it != m_pathCache.end()) {
         return it->second;
     }
@@ -170,19 +194,42 @@ u32 BindlessHeap::loadTexture(
     }
 
     GpuTexture tex{};
-    if (!loadTextureFromFile(vk, path, generateMipmaps, tex, alphaCoverageCutoff)) {
-        log::warn("Falling back to white texture for '{}'", path.string());
-        return m_whiteTexIndex;
+    if (m_batching) {
+        StagedTextureUpload up{};
+        if (!stageTextureFromFile(vk, path, generateMipmaps, tex, up, alphaCoverageCutoff, preferR8)) {
+            log::warn("Falling back to white texture for '{}'", path.string());
+            return m_whiteTexIndex;
+        }
+        if (tex.format == VK_FORMAT_R8_UNORM) {
+            ++m_batchR8Count;
+        }
+        m_pendingUploads.push_back(std::move(up));
+    } else {
+        if (!loadTextureFromFile(vk, path, generateMipmaps, tex, alphaCoverageCutoff, preferR8)) {
+            log::warn("Falling back to white texture for '{}'", path.string());
+            return m_whiteTexIndex;
+        }
     }
 
     const u32 idx = registerTexture(vk.device(), std::move(tex));
     m_pathCache.emplace(key, idx);
-    log::info("Bindless texture [{}] loaded: '{}' ({}x{}, mips={})", idx, path.filename().string(), tex.width, tex.height, tex.mipLevels);
+    if (!m_batching) {
+        log::info("Bindless texture [{}] loaded: '{}' ({}x{}, mips={}, fmt={})",
+                  idx, path.filename().string(), tex.width, tex.height, tex.mipLevels,
+                  tex.format == VK_FORMAT_R8_UNORM ? "R8" : "RGBA8");
+    }
     return idx;
 }
 
 void BindlessHeap::shutdown(VulkanContext& vk) {
     VkDevice device = vk.device();
+    for (auto& up : m_pendingUploads) {
+        destroyGpuBuffer(vk.allocator(), up.staging);
+    }
+    m_pendingUploads.clear();
+    m_batching     = false;
+    m_batchR8Count = 0;
+
     for (auto& tex : m_textures) {
         destroyGpuTexture(device, vk.allocator(), tex);
     }

@@ -13,6 +13,12 @@ namespace slime {
 
 class VulkanContext;
 
+enum class BufferAccess {
+    DeviceOnly,
+    HostWrite, // Sequential host-to-GPU writes (HOST_COHERENT)
+    HostRead,  // Cached GPU-to-host readback (HOST_COHERENT + RANDOM access)
+};
+
 struct GpuBuffer {
     VkBuffer        buffer        = VK_NULL_HANDLE;
     VmaAllocation   allocation    = nullptr;
@@ -27,9 +33,21 @@ struct GpuBuffer {
     VulkanContext&     vk,
     VkDeviceSize       size,
     VkBufferUsageFlags usage,
-    bool               hostVisible,
+    BufferAccess       access,
     GpuBuffer&         outBuffer
 );
+
+[[nodiscard]] inline bool createGpuBuffer(
+    VulkanContext&     vk,
+    VkDeviceSize       size,
+    VkBufferUsageFlags usage,
+    bool               hostVisible,
+    GpuBuffer&         outBuffer
+) {
+    return createGpuBuffer(vk, size, usage,
+                           hostVisible ? BufferAccess::HostWrite : BufferAccess::DeviceOnly,
+                           outBuffer);
+}
 
 [[nodiscard]] bool uploadToDeviceBuffer(
     VulkanContext&     vk,

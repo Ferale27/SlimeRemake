@@ -126,6 +126,9 @@ set(SLIME_ENGINE_SOURCES
     engine/world/RanchWorld.cpp
     engine/physics/PhysicsWorld.cpp
     engine/gameplay/PlayerController.cpp
+    engine/gameplay/VacpackViewmodel.cpp
+    engine/audio/AudioEngine.cpp
+    engine/ui/HudOverlay.cpp
     engine/sim/SlimeSolver.cpp
     engine/scene/ShowcaseScene.cpp
     engine/scene/RanchScene.cpp
@@ -149,6 +152,9 @@ set(SLIME_ENGINE_HEADERS
     engine/physics/PhysicsWorld.hpp
     engine/gameplay/PlayerController.hpp
     engine/gameplay/PhysicsParityTest.hpp
+    engine/gameplay/VacpackViewmodel.hpp
+    engine/audio/AudioEngine.hpp
+    engine/ui/HudOverlay.hpp
     engine/sim/SlimeECS.hpp
     engine/scene/SceneTypes.hpp
     engine/scene/ShowcaseScene.hpp

@@ -184,6 +184,9 @@ public:
         const glm::vec3&    courtyardCenter,
         const PhysicsWorld* physics = nullptr
     );
+    [[nodiscard]] bool consumeSlimeBounced() noexcept {
+        return m_slimeBounced.exchange(false, std::memory_order_relaxed);
+    }
 
 private:
     void runParallel(u32 count, const std::function<void(u32 begin, u32 end)>& fn);
@@ -196,6 +199,7 @@ private:
     u32                                     m_jobCount     = 0;
     u32                                     m_jobGen       = 0;
     std::atomic<u32>                        m_activeWorkers{0};
+    std::atomic<bool>                       m_slimeBounced{false};
     bool                                    m_stop         = false;
     f32                                     m_fixedAccum   = 0.0f;
     f32                                     m_fixedTime    = 0.0f;

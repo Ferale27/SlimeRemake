@@ -53,9 +53,10 @@ float3 evalSlimeBodyRamp(
         float stripeMask = saturate(
             (rawStripe - mat.stripeRemap1.x) * (mat.stripeRemap1.w - mat.stripeRemap1.z) / denom + mat.stripeRemap1.z
         );
-        shade = saturate(stripeMask * (shade + 0.15f) + gloss * 0.625f);
+        // Keep dark tabby stripes clearly legible instead of washing them out with double gloss
+        shade = saturate(lerp(0.18f, 1.0f, stripeMask) * (shade * 0.85f + 0.10f) + gloss * 0.25f);
     } else {
-        shade = saturate(shade + gloss * 0.625f + 0.15f);
+        shade = saturate(shade + gloss * 0.50f + 0.15f);
     }
 
     // Blend with _BodyLightingContribution (lines 94-95)

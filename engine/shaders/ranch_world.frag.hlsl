@@ -160,16 +160,16 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
         sssGlow = albedo * float3(1.15f, 1.12f, 0.68f) * tipScatter;
 
         float  halfLambert = saturate(NdotL * 0.5f + 0.5f);
-        float  sunTerm = smoothstep(0.16f, 0.82f, halfLambert) * gScene.sunDirIntensity.w * lerp(0.14f, 1.0f, shadow);
+        float  sunTerm = smoothstep(0.16f, 0.82f, halfLambert) * gScene.sunDirIntensity.w * lerp(0.30f, 1.0f, shadow);
         float  hemiT = saturate(N.y * 0.5f + 0.5f);
         float3 hemiAmbient = lerp(mat.rampLower.rgb, gScene.ambientSky.rgb, hemiT);
         float  heightT = saturate((input.worldPos.y + 8.0f) / 28.0f);
         float3 paintRamp = lerp(mat.rampLower.rgb, mat.rampUpper.rgb, saturate(hemiT * 0.65f + heightT * 0.35f));
         hemiAmbient = lerp(hemiAmbient, paintRamp * 1.18f, 0.38f);
 
-        float3 shadowAmbientTint = lerp(float3(0.66f, 0.68f, 0.88f), float3(1.06f, 0.98f, 0.88f), shadow);
+        float3 shadowAmbientTint = lerp(float3(0.90f, 0.82f, 0.82f), float3(1.06f, 0.99f, 0.90f), shadow);
         float3 localLight = evalRanchPointLights(input.worldPos, N);
-        float3 lighting = hemiAmbient * shadowAmbientTint * 0.64f + gScene.sunColor.rgb * sunTerm * 0.94f + localLight * 0.68f;
+        float3 lighting = hemiAmbient * shadowAmbientTint * 0.74f + gScene.sunColor.rgb * sunTerm * 0.90f + localLight * 0.68f;
         float3 finalGamma = albedo * lighting + sssGlow;
 
         float fogFactor = 0.0f;
@@ -179,10 +179,10 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
         float NdotL = dot(N, L);
         albedo = cutTex.rgb * mat.baseColor.rgb;
         float halfLambert = saturate(NdotL * 0.5f + 0.5f);
-        float sunTerm = smoothstep(0.16f, 0.82f, halfLambert) * gScene.sunDirIntensity.w * lerp(0.14f, 1.0f, shadow);
+        float sunTerm = smoothstep(0.16f, 0.82f, halfLambert) * gScene.sunDirIntensity.w * lerp(0.30f, 1.0f, shadow);
         float3 hemiAmbient = lerp(mat.rampLower.rgb, gScene.ambientSky.rgb, saturate(N.y * 0.5f + 0.5f));
-        float3 shadowAmbientTint = lerp(float3(0.66f, 0.68f, 0.88f), float3(1.06f, 0.98f, 0.88f), shadow);
-        float3 lighting = hemiAmbient * shadowAmbientTint * 0.64f + gScene.sunColor.rgb * sunTerm * 0.94f + evalRanchPointLights(input.worldPos, N) * 0.68f;
+        float3 shadowAmbientTint = lerp(float3(0.90f, 0.82f, 0.82f), float3(1.06f, 0.99f, 0.90f), shadow);
+        float3 lighting = hemiAmbient * shadowAmbientTint * 0.74f + gScene.sunColor.rgb * sunTerm * 0.90f + evalRanchPointLights(input.worldPos, N) * 0.68f;
         float3 finalGamma = albedo * lighting;
         float fogFactor = 0.0f;
         finalGamma = applyAtmosphericFog(finalGamma, input.worldPos, -V, dist, fogFactor);
@@ -224,18 +224,20 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
             float  alpha = saturate(0.22f + fresnel * 0.55f);
             return float4(hdr, alpha);
         } else {
-            // Standard _ALPHABLEND_ON glassScreens (alpha_glass + glass emission)
+            // Standard _ALPHABLEND_ON glassScreens (Upgrade terminal / RanchMarket / Exchange screens)
             float4 gTex   = sampleBindless(mat.primaryTexIdx, SAMPLER_REPEAT, input.uv0 * mat.scales0.xy);
             float3 gEmis  = (mat.detailTexIdx > 1u)
                 ? sampleBindless(mat.detailTexIdx, SAMPLER_REPEAT, input.uv0 * mat.scales0.xy).rgb
-                : float3(0.35f, 0.65f, 0.75f);
+                : float3(0.28f, 0.78f, 0.88f);
             float  NdotV   = saturate(dot(N, V));
-            float  fresnel = pow(1.0f - NdotV, 2.4f);
-            float3 col     = lerp(gEmis * 0.65f, gTex.rgb * mat.baseColor.rgb, 0.45f) + float3(0.20f, 0.32f, 0.36f) * fresnel;
+            float  fresnel = pow(1.0f - NdotV, 2.2f);
+            float  scan    = 0.88f + 0.12f * sin(input.uv0.y * 90.0f - gScene.cameraPosTime.w * 3.0f);
+            float3 holoCol = float3(0.24f, 0.86f, 0.76f) * scan;
+            float3 col     = lerp(gEmis * 0.85f, gTex.rgb * mat.baseColor.rgb, 0.30f) + holoCol * 0.42f + float3(0.32f, 0.68f, 0.76f) * fresnel;
             float  fogF    = 0.0f;
             col = applyAtmosphericFog(col, input.worldPos, -V, dist, fogF);
-            float  alpha = saturate(gTex.a * mat.baseColor.a * 0.55f + fresnel * 0.25f);
-            return float4(srgbToLinear(col), alpha);
+            float  alpha = saturate(gTex.a * mat.baseColor.a * 0.62f + fresnel * 0.28f);
+            return float4(srgbToLinear(col) + float3(0.18f, 0.65f, 0.58f) * (scan * (1.0f - fogF)), alpha);
         }
     }
 
@@ -296,21 +298,25 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
         }
 
         float  NdotV   = saturate(dot(N, V));
-        float  fresnel = pow(1.0f - NdotV, 2.4f);
+        float  fresnel = pow(1.0f - NdotV, 2.2f);
         float3 R       = reflect(-V, N);
         float2 mcUv    = evalMatcapUv(N, V);
         float3 matcap  = (mat.topperMainTexIdx > 1u)
             ? sampleBindless(mat.topperMainTexIdx, SAMPLER_CLAMP, mcUv).rgb
-            : float3(0.5f, 0.65f, 0.68f);
+            : float3(0.08f, 0.12f, 0.14f);
 
-        float3 baseGlass = mat.baseColor.rgb * lerp(0.65f, 1.50f, combinedInterior);
-        float3 skyRefl   = lerp(float3(0.16f, 0.34f, 0.38f), float3(0.40f, 0.72f, 0.72f), saturate(R.y * 0.6f + 0.40f));
-        float3 H         = normalize(L + V);
-        float  spec      = pow(saturate(dot(N, H)), 72.0f) * 0.75f * shadow;
-        float3 glassCol  = lerp(baseGlass, skyRefl * lerp(0.80f, 1.20f, matcap.r), saturate(0.18f + fresnel * 0.46f));
-        float  fogFactor = 0.0f;
+        // Steam RanchWindow: deep dark interior tinted glass + crisp bright sky-horizon reflection band + matcap sheen
+        float3 baseGlass   = mat.baseColor.rgb * lerp(0.45f, 1.35f, combinedInterior);
+        float3 horizonDark = float3(0.04f, 0.10f, 0.13f);
+        float3 skyBand     = lerp(float3(0.28f, 0.64f, 0.62f), float3(0.92f, 0.96f, 0.80f), smoothstep(-0.05f, 0.42f, R.y));
+        float3 skyRefl     = lerp(horizonDark, skyBand, smoothstep(-0.18f, 0.25f, R.y));
+        float  reflWeight  = saturate(0.28f + fresnel * 0.56f + matcap.r * 1.35f);
+        float3 H           = normalize(L + V);
+        float  spec        = pow(saturate(dot(N, H)), 64.0f) * 1.15f * shadow;
+        float3 glassCol    = lerp(baseGlass, skyRefl + matcap * 1.45f, reflWeight);
+        float  fogFactor   = 0.0f;
         glassCol = applyAtmosphericFog(glassCol, input.worldPos, -V, dist, fogFactor);
-        float3 glassLin  = srgbToLinear(glassCol) + gScene.sunColor.rgb * (1.25f * spec * (1.0f - fogFactor));
+        float3 glassLin    = srgbToLinear(glassCol) + gScene.sunColor.rgb * (1.35f * spec * (1.0f - fogFactor));
         return float4(glassLin, 1.0f);
     }
 
@@ -505,14 +511,14 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
         float3 colPainted = vPert * lerp(1.0f, hueToRgb(hPert), sPert);
         float3 r0_lit     = colPainted * (1.0f - selfLitW);
 
-        float  diffTerm   = max(lerp(gloss * 0.5f, 1.0f, NdotL * shadow), 0.0f);
+        float  diffTerm   = max(lerp(gloss * 0.5f, 1.0f, lerp(0.32f, 1.0f, shadow) * max(NdotL, 0.0f)), 0.0f);
         float3 localLight = evalRanchPointLights(input.worldPos, N);
-        float3 finalLight = diffTerm * lightCol + twoAmbient + localLight * 0.72f;
+        float3 finalLight = diffTerm * lightCol + twoAmbient * lerp(0.90f, 1.06f, shadow) + localLight * 0.72f;
         float3 finalGamma = r2_base + (finalLight * r0_lit + specTight) + col * (ovAlpha * 0.30f);
 
         float fogFactor = 0.0f;
         finalGamma = applyAtmosphericFog(finalGamma, input.worldPos, -V, dist, fogFactor);
-        float3 hdrLinear = srgbToLinear(finalGamma) + float3(2.2f, 2.05f, 1.70f) * (glowMask * (1.0f - fogFactor));
+        float3 hdrLinear = srgbToLinear(finalGamma) + float3(3.4f, 3.1f, 2.4f) * (glowMask * (1.0f - fogFactor));
         return float4(hdrLinear, 1.0f);
     }
 
@@ -725,7 +731,7 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
 
     // Stylized Ranch Sunlight + CSM Shadows + Paintlight Ramp & Hemispheric Sky/Ground lighting (Gamma space)
     float  halfLambert = saturate(NdotL * 0.5f + 0.5f);
-    float  sunTerm = smoothstep(0.16f, 0.82f, halfLambert) * gScene.sunDirIntensity.w * lerp(0.14f, 1.0f, shadow);
+    float  sunTerm = smoothstep(0.16f, 0.82f, halfLambert) * gScene.sunDirIntensity.w * lerp(0.30f, 1.0f, shadow);
 
     float  hemiT = saturate(N.y * 0.5f + 0.5f);
     float3 hemiAmbient = lerp(mat.rampLower.rgb, gScene.ambientSky.rgb, hemiT);
@@ -735,9 +741,9 @@ float4 PSMain(RanchWorldVSOut input) : SV_Target0 {
         hemiAmbient = lerp(hemiAmbient, paintRamp * 1.18f, 0.38f);
     }
 
-    float3 shadowAmbientTint = lerp(float3(0.66f, 0.68f, 0.88f), float3(1.06f, 0.98f, 0.88f), shadow);
+    float3 shadowAmbientTint = lerp(float3(0.90f, 0.82f, 0.82f), float3(1.06f, 0.99f, 0.90f), shadow);
     float3 localLight = evalRanchPointLights(input.worldPos, N);
-    float3 lighting = hemiAmbient * shadowAmbientTint * 0.64f + gScene.sunColor.rgb * sunTerm * 0.94f + localLight * 0.68f;
+    float3 lighting = hemiAmbient * shadowAmbientTint * 0.74f + gScene.sunColor.rgb * sunTerm * 0.90f + localLight * 0.68f;
 
     float3 H_env   = normalize(L + V);
     float  specEnv = pow(saturate(dot(N, H_env)), 24.0f) * surfaceSpec * shadow;

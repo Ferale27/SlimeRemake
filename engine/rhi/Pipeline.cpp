@@ -141,6 +141,14 @@ bool createGraphicsPipeline(
                 {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(CookedVertex, color)},
             };
             break;
+        case VertexInputKind::PosNrmTanUv0:
+            attrs = {
+                {0, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(CookedVertex, pos)},
+                {1, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(CookedVertex, normal)},
+                {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(CookedVertex, tangent)},
+                {3, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(CookedVertex, uv0)},
+            };
+            break;
         case VertexInputKind::None:
         default:
             break;

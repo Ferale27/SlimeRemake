@@ -33,7 +33,7 @@ float4 PSMain(FSIn input) : SV_Target0 {
 
     // Soft colored ambient occlusion (warmer shadows rather than flat black)
     float  aoFactor = lerp(1.0f, ao, gPc.p0.y);
-    float3 aoTint   = lerp(float3(0.84f, 0.78f, 0.86f), float3(1.0f, 1.0f, 1.0f), aoFactor);
+    float3 aoTint   = lerp(float3(0.92f, 0.85f, 0.86f), float3(1.0f, 1.0f, 1.0f), aoFactor);
     float3 col      = hdr * aoFactor * aoTint + bloom * gPc.p0.x;
 
     col *= gPc.p0.z;

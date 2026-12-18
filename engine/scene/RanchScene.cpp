@@ -150,9 +150,11 @@ bool RanchScene::init(
     VulkanContext&               vk,
     const std::filesystem::path& phase1Root,
     const std::filesystem::path& ranchRoot,
+    const std::filesystem::path& uiVacAudioRoot,
     const std::filesystem::path& shadersDir,
     u32                          initialSlimeCount,
-    bool                         startMouseLook
+    bool                         startMouseLook,
+    bool                         enableAudio
 ) {
     m_mouseLookActive = startMouseLook;
 
@@ -208,9 +210,19 @@ bool RanchScene::init(
     }
     (void)loadRanchLighting(phase1Root / "ranch_env/ranch_lighting.json", m_lighting);
 
-    // 4. Create CSM Shadow Map, PostProcess (HDR MSAA 4x + GTAO + Bloom), Descriptors, GPU Buffers, and Pipelines
+    // Load real Steam `PerlinFullSoft_alpha.png` cloud noise texture for 1:1 `SR/AMP/Skybox/Clouds1Layer`
+    const auto cloudTexPath = uiVacAudioRoot / "textures/PerlinFullSoft_alpha.png";
+    if (std::filesystem::exists(cloudTexPath)) {
+        m_cloudNoiseTexIdx = m_bindless.loadTexture(vk, cloudTexPath, true);
+    }
+
+    // 4. Create CSM Shadow Map, PostProcess, Vacpack Viewmodel, HUD Overlay, Audio, Descriptors, and Pipelines
     if (!createShadowResources(vk) ||
         !m_postProcess.init(vk, vk.swapchainExtent(), shadersDir) ||
+        !m_vacpack.init(vk, m_bindless, uiVacAudioRoot, shadersDir,
+                        m_postProcess.hdrFormat(), m_postProcess.depthFormat(), m_postProcess.msaaSamples()) ||
+        !m_hud.init(vk, m_bindless, uiVacAudioRoot, shadersDir, vk.swapchainFormat()) ||
+        !m_audio.init(uiVacAudioRoot / "audio", enableAudio) ||
         !createDescriptorsAndBuffers(vk) ||
         !createPipelines(vk, shadersDir)) {
         shutdown(vk);
@@ -684,7 +696,11 @@ bool RanchScene::createPipelines(VulkanContext& vk, const std::filesystem::path&
 void RanchScene::update(Window& window, const FrameInput& input, f32 dt) {
     m_time += dt;
     // Authentic Slime Rancher TimeDirector pacing: 1 game hour per 60 real seconds (24 min/day)
-    m_timeOfDayHours = std::fmod(m_timeOfDayHours + dt / 60.0f, 24.0f);
+    const f32 nextTod = m_timeOfDayHours + dt / 60.0f;
+    if (nextTod >= 24.0f) {
+        ++m_dayNumber;
+    }
+    m_timeOfDayHours = std::fmod(nextTod, 24.0f);
 
     if (input.pressedTab) {
         m_mouseLookActive = !m_mouseLookActive;
@@ -715,6 +731,41 @@ void RanchScene::update(Window& window, const FrameInput& input, f32 dt) {
     m_solver.step(m_slimes, m_scratchArena, m_heightGrid, m_player, dt, glm::vec3(0.0f), &m_physics);
     const auto t1 = std::chrono::steady_clock::now();
     m_lastSolverMs = std::chrono::duration<f32, std::milli>(t1 - t0).count();
+
+    // 2b. Dispatch exact Vacpack events to Animator, HUD & AudioEngine
+    if (m_player.consumeSlotChanged()) {
+        m_vacpack.onSwitchSlot();
+        m_audio.playSlotSelect();
+    }
+    if (m_player.consumeVacFired()) {
+        m_vacpack.onShoot();
+        m_hud.notifySlotPulse(m_player.selectedSlot());
+        m_audio.playVacShoot();
+    }
+    if (m_player.consumeVacEmpty()) {
+        m_audio.playVacEmpty();
+    }
+    if (m_player.consumeVacBurst()) {
+        m_vacpack.onAirBurst();
+        m_audio.playVacBurst();
+    }
+    if (m_player.consumeVacBurstNoEnergy()) {
+        m_audio.playVacBurstNoEnergy();
+    }
+    u32 acquiredSlot = 0;
+    if (m_player.consumeVacAcquired(acquiredSlot)) {
+        m_hud.notifySlotPulse(acquiredSlot);
+        m_audio.playVacAcquire();
+    }
+    if (m_player.consumeVacRejected()) {
+        m_audio.playVacReject();
+    }
+    if (m_player.consumeVacHeld()) {
+        m_audio.playVacHeld();
+    }
+    m_vacpack.update(m_player, dt);
+    m_hud.update(m_player, dt);
+    m_audio.update(m_player, dt, m_solver.consumeSlimeBounced());
 
     // 3. Telemetry in window title every 0.25s
     m_titleAccumSec += dt;
@@ -801,7 +852,7 @@ void RanchScene::renderShadowPass(const VulkanContext& vk, VkCommandBuffer cmd, 
     const glm::vec3 goldenAmbSky{0.92f, 0.64f, 0.46f};
     glm::vec3 ambSky = glm::mix(glm::mix(baseAmbSky, goldenAmbSky, goldenHour * 0.45f), nightAmbSky, nightFactor);
 
-    const glm::vec3 baseFog = glm::vec3(m_lighting.fogColor);
+    const glm::vec3 baseFog = glm::mix(glm::vec3(m_lighting.fogColor), glm::vec3(0.56f, 0.84f, 0.68f), 0.48f);
     glm::vec3 fogCol = glm::mix(glm::mix(baseFog, goldenHorizon * 0.92f, goldenHour * 0.65f), nightHorizon * 0.85f, nightFactor);
 
     SceneUniformsGpu sceneUbo{};
@@ -812,10 +863,10 @@ void RanchScene::renderShadowPass(const VulkanContext& vk, VkCommandBuffer cmd, 
     sceneUbo.ambientGround   = {glm::mix(glm::vec3(m_lighting.ambientGround), nightAmbSky * 0.75f, nightFactor), 1.0f};
     sceneUbo.sunDirIntensity = {celestialDir.x, celestialDir.y, celestialDir.z, sunIntensity};
     sceneUbo.sunColor        = {sunCol, 1.0f};
-    sceneUbo.fogColor        = {fogCol, 0.0f};
+    sceneUbo.fogColor        = {fogCol, static_cast<f32>(m_cloudNoiseTexIdx)};
     sceneUbo.skyZenith       = {skyZenith, tod};
     sceneUbo.skyHorizon      = {skyHorizon, nightFactor};
-    sceneUbo.fogParams       = {0.0042f, 38.0f, -2.0f, 0.045f};
+    sceneUbo.fogParams       = {0.0082f, 24.0f, -2.0f, 0.040f};
 
     // Local Ranch Point Lights (warm porch lamp, wooden arch lantern, market glow, garden lantern)
     const f32 lampBoost = glm::mix(0.45f, 1.45f, std::max(nightFactor, goldenHour * 0.65f));
@@ -1116,13 +1167,21 @@ void RanchScene::renderShadowPass(const VulkanContext& vk, VkCommandBuffer cmd, 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ambientParticlesPipe);
     vkCmdDraw(cmd, 320u * 6u, 1u, 0u, 0u);
 
+    // Pass G: World-space Vacpack suction cone VFX & depth-compressed 3D Vacpack viewmodel
+    m_vacpack.renderWorldVfx(cmd, frameIndex, m_bindless.descriptorSet(), viewProj, m_player);
+    m_vacpack.renderViewmodel(cmd, frameIndex, m_bindless.descriptorSet(), extent, sunDir, sunIntensity, sunCol, ambSky);
+
     // 8. Hardware MSAA 4x resolve + Half-Res GTAO + Bilateral Blur + 4-Level Dual-Kawase Bloom
     m_postProcess.endHdrMsaaAndRunPost(cmd, fovYRad, 0.1f, 350.0f, &vk, frameIndex);
 }
 
-void RanchScene::render(VkCommandBuffer cmd, u32 /*frameIndex*/, VkExtent2D /*extent*/) {
+void RanchScene::render(VkCommandBuffer cmd, u32 frameIndex, VkExtent2D extent) {
     // Composite resolved HDR * GTAO + Dual-Kawase Bloom -> Swapchain with stylized roll-off
     m_postProcess.renderComposite(cmd);
+
+    // Overlay crisp 2D Steam-style HUD (reticle, day/clock, Newbucks, Health/Energy, 4 Vac slots)
+    m_hud.buildFrame(frameIndex, extent, m_player, m_timeOfDayHours, m_dayNumber, m_newbucks, m_health);
+    m_hud.render(cmd, frameIndex, m_bindless.descriptorSet(), extent);
 }
 
 void RanchScene::shutdown(VulkanContext& vk) {
@@ -1174,6 +1233,9 @@ void RanchScene::shutdown(VulkanContext& vk) {
     }
 
     destroyShadowResources(vk);
+    m_audio.shutdown();
+    m_hud.shutdown(vk);
+    m_vacpack.shutdown(vk);
     m_postProcess.shutdown(vk);
 
     destroyGpuMesh(alloc, m_tabbyEarsMesh);

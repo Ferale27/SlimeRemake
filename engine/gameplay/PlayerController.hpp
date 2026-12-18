@@ -4,6 +4,7 @@
 
 #include <array>
 
+#include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 
 namespace slime {
@@ -133,15 +134,41 @@ public:
     [[nodiscard]] glm::vec3 prevVacNozzlePosition() const noexcept { return m_prevVacOrigin; }
     [[nodiscard]] bool      hasPrevVacNozzle() const noexcept { return m_hasPrevVacOrigin; }
 
-    [[nodiscard]] VacMode vacMode() const noexcept { return m_vacMode; }
-    [[nodiscard]] f32     energy() const noexcept { return m_state.energy; }
-    [[nodiscard]] bool    isJetpackActive() const noexcept { return m_state.jetpackActive; }
+    [[nodiscard]] VacMode   vacMode() const noexcept { return m_vacMode; }
+    [[nodiscard]] f32       energy() const noexcept { return m_state.energy; }
+    [[nodiscard]] bool      isJetpackActive() const noexcept { return m_state.jetpackActive; }
+    [[nodiscard]] bool      isGrounded() const noexcept { return m_state.grounded; }
+    [[nodiscard]] bool      isSprinting() const noexcept { return m_state.sprinting; }
+    [[nodiscard]] bool      isHoldingSlime() const noexcept { return m_holdingSlime; }
+    [[nodiscard]] bool      isPointedAtVaccable() const noexcept { return m_pointedAtVaccable; }
+    [[nodiscard]] glm::vec2 lastMouseDelta() const noexcept { return m_lastMouseDelta; }
+    [[nodiscard]] bool      justJumped() const noexcept { return m_justJumped; }
+    [[nodiscard]] bool      justLanded() const noexcept { return m_justLanded; }
+    [[nodiscard]] bool      consumeSlotChanged() noexcept { const bool v = m_slotChanged; m_slotChanged = false; return v; }
+    [[nodiscard]] bool      consumeVacFired() noexcept { const bool v = m_vacFired; m_vacFired = false; return v; }
+    [[nodiscard]] bool      consumeVacEmpty() noexcept { const bool v = m_vacEmpty; m_vacEmpty = false; return v; }
+    [[nodiscard]] bool      consumeVacBurst() noexcept { const bool v = m_vacBurst; m_vacBurst = false; return v; }
+    [[nodiscard]] bool      consumeVacBurstNoEnergy() noexcept { const bool v = m_vacBurstNoEnergy; m_vacBurstNoEnergy = false; return v; }
+    [[nodiscard]] bool      consumeVacAcquired(u32& outSlot) noexcept {
+        const bool v = m_vacAcquired;
+        outSlot = m_vacAcquiredSlot;
+        m_vacAcquired = false;
+        return v;
+    }
+    [[nodiscard]] bool      consumeVacRejected() noexcept { const bool v = m_vacRejected; m_vacRejected = false; return v; }
+    [[nodiscard]] bool      consumeVacHeld() noexcept { const bool v = m_vacHeld; m_vacHeld = false; return v; }
+
+    void setPointedAtVaccable(bool v) noexcept { m_pointedAtVaccable = v; }
+    void setHoldingSlime(bool v) noexcept { m_holdingSlime = v; }
+    void notifyVacAcquired(u32 slotIdx) noexcept { m_vacAcquired = true; m_vacAcquiredSlot = slotIdx; }
+    void notifyVacRejected() noexcept { m_vacRejected = true; }
+    void notifyVacHeld() noexcept { m_vacHeld = true; }
 
     [[nodiscard]] const std::array<AmmoSlot, 4>& ammoSlots() const noexcept { return m_ammo; }
     [[nodiscard]] u32 selectedSlot() const noexcept { return m_selectedSlot; }
 
     [[nodiscard]] bool hasAmmoSpace(u8 typeId) const noexcept;
-    [[nodiscard]] bool tryAddAmmo(u8 typeId);
+    [[nodiscard]] bool tryAddAmmo(u8 typeId, u32* outSlotIdx = nullptr);
     [[nodiscard]] bool consumeShootHeldRequest(glm::vec3& outOrigin, glm::vec3& outDir);
     [[nodiscard]] bool consumeShootRequest(u8& outTypeId, glm::vec3& outOrigin, glm::vec3& outDir);
     [[nodiscard]] bool consumeAirBurstRequest(glm::vec3& outOrigin, glm::vec3& outDir);
@@ -167,6 +194,21 @@ private:
     bool                    m_hasPrevVacOrigin = false;
     u32                     m_selectedSlot     = 0;
     std::array<AmmoSlot, 4> m_ammo{};
+    bool                    m_wasGrounded      = true;
+    bool                    m_justJumped       = false;
+    bool                    m_justLanded       = false;
+    bool                    m_slotChanged      = false;
+    bool                    m_vacFired         = false;
+    bool                    m_vacEmpty         = false;
+    bool                    m_vacBurst         = false;
+    bool                    m_vacBurstNoEnergy = false;
+    bool                    m_vacAcquired      = false;
+    u32                     m_vacAcquiredSlot  = 0;
+    bool                    m_vacRejected      = false;
+    bool                    m_vacHeld          = false;
+    bool                    m_holdingSlime     = false;
+    bool                    m_pointedAtVaccable = false;
+    glm::vec2               m_lastMouseDelta{0.0f};
 };
 
 } // namespace slime

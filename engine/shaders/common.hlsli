@@ -114,14 +114,14 @@ float3 applyAtmosphericFog(float3 colGamma, float3 worldPos, float3 viewDirFromC
     float d          = max(dist - startDist, 0.0f);
     float distFog    = 1.0f - exp(-d * gScene.fogParams.x);
     float heightAbove = max(worldPos.y - gScene.fogParams.z, 0.0f);
-    float heightMod   = lerp(0.58f, 1.15f, exp(-heightAbove * gScene.fogParams.w));
-    float fogFactor   = saturate(distFog * heightMod) * 0.68f;
+    float heightMod   = lerp(0.72f, 1.15f, exp(-heightAbove * gScene.fogParams.w));
+    float fogFactor   = saturate(distFog * heightMod) * 0.78f;
     outFogFactor      = fogFactor;
 
     float3 sunDir     = normalize(gScene.sunDirIntensity.xyz);
     float  sunAlign   = saturate(dot(viewDirFromCam, sunDir));
     float  inScatter  = pow(sunAlign, 6.0f) * (1.0f - gScene.skyHorizon.w * 0.85f);
-    float3 fogTint    = lerp(gScene.fogColor.rgb, gScene.sunColor.rgb * 1.08f, saturate(inScatter * 0.52f));
+    float3 fogTint    = lerp(gScene.fogColor.rgb, gScene.sunColor.rgb * 1.06f, saturate(inScatter * 0.42f));
     return lerp(colGamma, fogTint, fogFactor);
 }
 

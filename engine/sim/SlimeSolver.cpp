@@ -734,11 +734,14 @@ void SlimeSolver::step(
                     world.vacHeld[i] = 1u;
 
                     if (world.vacScaleTimer[i] <= 0.0f) {
-                        if (player.tryAddAmmo(world.typeId[i])) {
+                        u32 acquiredSlot = 0;
+                        if (player.tryAddAmmo(world.typeId[i], &acquiredSlot)) {
+                            player.notifyVacAcquired(acquiredSlot);
                             world.removeSwap(i);
                             continue;
                         } else {
-                            // Slots filled mid-animation: release cleanly
+                            // Slots filled mid-animation: release cleanly + play VacReject
+                            player.notifyVacRejected();
                             releaseSlime(i);
                         }
                     }
@@ -818,6 +821,7 @@ void SlimeSolver::step(
                             // Full ammo slots -> hold slime on LockPos (1:1 WeaponVacuum hold)
                             world.vacState[i] = 3u;
                             heldIdx = i;
+                            player.notifyVacHeld();
                         }
                     } else if (d2 > (P::VAC_MAX_DIST + 2.0f) * (P::VAC_MAX_DIST + 2.0f)) {
                         releaseSlime(i);
@@ -834,6 +838,20 @@ void SlimeSolver::step(
             }
         }
     }
+
+    // Exact WeaponVacuum::UpdateCrosshair() + holding flag for HUD & Vacpack Animator
+    bool pointedAtAny = (heldIdx != UINT32_MAX);
+    if (!pointedAtAny) {
+        for (u32 i = 0; i < world.count; ++i) {
+            const f32 r = world.radius[i];
+            if (isInVacRegion(world.posX[i], world.posY[i] + r, world.posZ[i], r)) {
+                pointedAtAny = true;
+                break;
+            }
+        }
+    }
+    player.setPointedAtVaccable(pointedAtAny);
+    player.setHoldingSlime(heldIdx != UINT32_MAX);
 
     // Update shoot scale-up tween (0.2 -> 1.0 over 0.1s) for free slimes
     for (u32 i = 0; i < world.count; ++i) {
@@ -1049,6 +1067,7 @@ void SlimeSolver::step(
                             vz += (fastHash01(sj ^ 0xc2b2ae35u) * 2.0f - 1.0f) * halfJ;
                             world.nextJumpTimer[i] = C::TIME_BETWEEN_JUMPS;
                             world.isGrounded[i]    = 0u;
+                            m_slimeBounced.store(true, std::memory_order_relaxed);
                         }
                     } else if (mode == 1u) {
                         // Mode.SCOOT: RotateTowards(scootDir, 1, 1) + rhythmic 1 Hz scoot along horizontal forward
@@ -1509,13 +1528,13 @@ void SlimeSolver::step(
             rpy += rvy * timeFactor;
             rpz += rvz * timeFactor;
 
-            // Safety clamp only for extreme teleport/eject spikes (>0.55m lag)
+            // Safety clamp against extreme teleport/eject spikes (>0.24m lag)
             f32 ox = rpx - tx;
             f32 oy = rpy - ty;
             f32 oz = rpz - tz;
             const f32 oSq = ox * ox + oy * oy + oz * oz;
-            if (oSq > 0.3025f) {
-                const f32 s = 0.55f / std::sqrt(oSq);
+            if (oSq > 0.0576f) {
+                const f32 s = 0.24f / std::sqrt(oSq);
                 ox *= s; oy *= s; oz *= s;
                 rpx = tx + ox;
                 rpy = ty + oy;
@@ -1529,10 +1548,12 @@ void SlimeSolver::step(
             world.rubVelY[i] = rvy;
             world.rubVelZ[i] = rvz;
 
-            // Appearance.InverseTransformPoint(rubPos) * heldFactor
+            // Appearance.InverseTransformPoint(rubPos) * heldFactor, soft-clamped so equatorial bones never invert poles
             const f32 heldFactor = (world.vacHeld[i] != 0u) ? C::RUBBER_VAC_FACTOR : 1.0f;
             glm::vec3 locOff = quatRotateInv(qx, qy, qz, qw, {ox, oy, oz}) * heldFactor;
-            locOff.y = std::max(locOff.y, -0.44f); // keep belly above ground contact pole on high drops
+            locOff.x = std::clamp(locOff.x, -0.14f, 0.14f);
+            locOff.y = std::clamp(locOff.y, -0.18f, 0.11f);
+            locOff.z = std::clamp(locOff.z, -0.14f, 0.14f);
             world.rubOffX[i] = locOff.x;
             world.rubOffY[i] = locOff.y;
             world.rubOffZ[i] = locOff.z;

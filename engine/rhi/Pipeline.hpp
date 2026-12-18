@@ -24,6 +24,7 @@ enum class VertexInputKind {
     SlimeBody,     // pos(0), normal(1), uv0(3), uv1(4)
     SlimeBodyInst, // pos(0), normal(1), uv0(3), uv1(4), color(5) — 1:1 skinned instanced slimes
     SlimeFace,    // pos(0), normal(1), tangent(2), uv0(3), color(5)
+    PosNrmTanUv0, // pos(0), normal(1), tangent(2), uv0(3) — first-person Vacpack viewmodel
 };
 
 struct GraphicsPipelineDesc {

@@ -142,6 +142,21 @@ void PlayerController::init(const glm::vec3& spawnPos) {
     m_prevVacOrigin    = vacNozzlePosition();
     m_hasPrevVacOrigin = false;
     m_selectedSlot     = 0;
+    m_wasGrounded      = true;
+    m_justJumped       = false;
+    m_justLanded       = false;
+    m_slotChanged      = false;
+    m_vacFired          = false;
+    m_vacEmpty          = false;
+    m_vacBurst          = false;
+    m_vacBurstNoEnergy  = false;
+    m_vacAcquired       = false;
+    m_vacAcquiredSlot   = 0;
+    m_vacRejected       = false;
+    m_vacHeld           = false;
+    m_holdingSlime      = false;
+    m_pointedAtVaccable = false;
+    m_lastMouseDelta    = glm::vec2(0.0f);
     // Start with a few slimes preloaded in slots 1 & 2 so left-click shooting works right away!
     m_ammo[0] = {0, 10}; // 10 Pink Slimes
     m_ammo[1] = {1, 10}; // 10 Tabby Slimes
@@ -188,13 +203,24 @@ void PlayerController::update(const FrameInput& input, PhysicsWorld& physics, f3
     m_hasPrevVacOrigin = true;
 
     if (mouseLookEnabled) {
+        m_lastMouseDelta = {input.mouseDeltaX, input.mouseDeltaY};
         m_yaw   -= input.mouseDeltaX * 0.0024f;
         m_pitch -= input.mouseDeltaY * 0.0024f;
         m_pitch  = std::clamp(m_pitch, -1.42f, 1.42f);
+    } else {
+        m_lastMouseDelta = {0.0f, 0.0f};
     }
 
     if (input.pressedExpression >= 0 && input.pressedExpression < 4) {
-        m_selectedSlot = static_cast<u32>(input.pressedExpression);
+        const u32 nextSlot = static_cast<u32>(input.pressedExpression);
+        if (nextSlot != m_selectedSlot) {
+            m_selectedSlot = nextSlot;
+            m_slotChanged  = true;
+        }
+    } else if (std::abs(input.wheelDelta) > 0.1f) {
+        const i32 dir = (input.wheelDelta > 0.0f) ? -1 : 1;
+        m_selectedSlot = static_cast<u32>((static_cast<i32>(m_selectedSlot) + dir + 4) % 4);
+        m_slotChanged  = true;
     }
 
     // WeaponVacuum::Update() resets launchedHeld on fresh attack/vac/burst press
@@ -215,9 +241,13 @@ void PlayerController::update(const FrameInput& input, PhysicsWorld& physics, f3
         m_vacMode = VacMode::None;
     }
 
-    if (input.pressedE && m_state.energy >= PlayerConstants::VAC_AIRBURST_ENERGY) {
-        m_state.energy -= PlayerConstants::VAC_AIRBURST_ENERGY;
-        m_burstPending  = true;
+    if (input.pressedE) {
+        if (m_state.energy >= PlayerConstants::VAC_AIRBURST_ENERGY) {
+            m_state.energy -= PlayerConstants::VAC_AIRBURST_ENERGY;
+            m_burstPending  = true;
+        } else {
+            m_vacBurstNoEnergy = true;
+        }
     }
 
     m_shootTimer = std::max(0.0f, m_shootTimer - dt);
@@ -236,11 +266,18 @@ void PlayerController::update(const FrameInput& input, PhysicsWorld& physics, f3
     moveIn.jumpHeld    = input.keySpace;
     moveIn.sprintHeld  = input.keyShift;
 
+    m_justJumped = false;
+    m_justLanded = false;
+
     // Fixed 60 Hz physics loop matching Unity FixedUpdate
     m_fixedAccum = std::min(m_fixedAccum + dt, 0.1f);
     while (m_fixedAccum >= PlayerConstants::FIXED_DT) {
         moveIn.jumpPressed = m_jumpPressedLatch;
         m_jumpPressedLatch = false;
+
+        if (moveIn.jumpPressed && m_state.grounded) {
+            m_justJumped = true;
+        }
 
         m_prevFeetPos = m_feetPos;
         const glm::vec3 desiredVel = stepPlayerKinematics(
@@ -256,6 +293,10 @@ void PlayerController::update(const FrameInput& input, PhysicsWorld& physics, f3
         const CharacterMoveResult res = physics.movePlayer(desiredVel, PlayerConstants::FIXED_DT);
         m_feetPos           = res.feetPos;
         m_actualVel         = res.actualVel;
+        if (!m_wasGrounded && res.grounded && m_actualVel.y < -2.0f) {
+            m_justLanded = true;
+        }
+        m_wasGrounded       = res.grounded;
         m_state.grounded    = res.grounded;
         m_state.headContact = res.headContact;
 
@@ -280,19 +321,23 @@ bool PlayerController::hasAmmoSpace(u8 typeId) const noexcept {
     return false;
 }
 
-bool PlayerController::tryAddAmmo(u8 typeId) {
+bool PlayerController::tryAddAmmo(u8 typeId, u32* outSlotIdx) {
     // 1. Try existing matching slot
-    for (auto& s : m_ammo) {
+    for (u32 i = 0; i < 4u; ++i) {
+        auto& s = m_ammo[i];
         if (s.count > 0 && s.typeId == typeId && s.count < PlayerConstants::VAC_SLOT_CAPACITY) {
             ++s.count;
+            if (outSlotIdx) *outSlotIdx = i;
             return true;
         }
     }
     // 2. Try empty slot
-    for (auto& s : m_ammo) {
+    for (u32 i = 0; i < 4u; ++i) {
+        auto& s = m_ammo[i];
         if (s.count == 0) {
             s.typeId = typeId;
             s.count  = 1;
+            if (outSlotIdx) *outSlotIdx = i;
             return true;
         }
     }
@@ -307,6 +352,7 @@ bool PlayerController::consumeShootHeldRequest(glm::vec3& outOrigin, glm::vec3& 
     outDir         = forwardDir();
     m_shootTimer   = PlayerConstants::VAC_SHOOT_COOLDOWN;
     m_launchedHeld = true;
+    m_vacFired     = true;
     return true;
 }
 
@@ -325,7 +371,11 @@ bool PlayerController::consumeShootRequest(u8& outTypeId, glm::vec3& outOrigin, 
                 break;
             }
         }
-        if (!found) return false;
+        if (!found) {
+            m_shootTimer = PlayerConstants::VAC_SHOOT_COOLDOWN;
+            m_vacEmpty   = true;
+            return false;
+        }
     }
 
     AmmoSlot& activeSlot = m_ammo[m_selectedSlot];
@@ -334,6 +384,7 @@ bool PlayerController::consumeShootRequest(u8& outTypeId, glm::vec3& outOrigin, 
     outOrigin    = vacNozzlePosition();
     outDir       = forwardDir();
     m_shootTimer = PlayerConstants::VAC_SHOOT_COOLDOWN;
+    m_vacFired   = true;
     return true;
 }
 
@@ -342,6 +393,7 @@ bool PlayerController::consumeAirBurstRequest(glm::vec3& outOrigin, glm::vec3& o
     m_burstPending = false;
     outOrigin = vacNozzlePosition();
     outDir    = forwardDir();
+    m_vacBurst = true;
     return true;
 }
 

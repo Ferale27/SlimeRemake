@@ -25,10 +25,10 @@ float4 PSMain(SlimeBodyVSOut input) : SV_Target0 {
 
     // Gentle CSM shadow modulation (keeps luminous jelly feel even in shade) + base contact AO
     float  shadow        = sampleCsmShadowFast(input.worldPos, N, viewDist);
-    float  litFactor     = lerp(0.76f, 1.0f, shadow);
-    float  baseContactAo = lerp(0.84f, 1.0f, smoothstep(0.0f, 0.22f, uv_u.y));
+    float  litFactor     = lerp(0.80f, 1.0f, shadow);
+    float  baseContactAo = lerp(0.88f, 1.0f, smoothstep(0.0f, 0.22f, uv_u.y));
 
-    float3 brightTerm = rampColor * litFactor + gloss * (0.625f * lerp(0.45f, 1.0f, shadow));
+    float3 brightTerm = rampColor * litFactor + gloss * (0.38f * lerp(0.45f, 1.0f, shadow));
     float3 litTerm    = rampColor * gScene.ambientSky.rgb * litFactor;
     float3 localLight = evalRanchPointLights(input.worldPos, N);
     float3 finalGamma = lerp(litTerm, brightTerm, 0.80f) * baseContactAo + rampColor * localLight * 0.32f;

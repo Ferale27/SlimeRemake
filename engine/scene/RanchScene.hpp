@@ -2,9 +2,11 @@
 
 #include "assets/MaterialLoader.hpp"
 #include "assets/MeshLoader.hpp"
+#include "audio/AudioEngine.hpp"
 #include "core/Arena.hpp"
 #include "core/Types.hpp"
 #include "gameplay/PlayerController.hpp"
+#include "gameplay/VacpackViewmodel.hpp"
 #include "physics/PhysicsWorld.hpp"
 #include "rhi/BindlessHeap.hpp"
 #include "rhi/Buffer.hpp"
@@ -12,6 +14,7 @@
 #include "rhi/VulkanContext.hpp"
 #include "scene/SceneTypes.hpp"
 #include "sim/SlimeECS.hpp"
+#include "ui/HudOverlay.hpp"
 #include "world/RanchWorld.hpp"
 
 #include <array>
@@ -40,9 +43,11 @@ public:
         VulkanContext&               vk,
         const std::filesystem::path& phase1Root,
         const std::filesystem::path& ranchRoot,
+        const std::filesystem::path& uiVacAudioRoot,
         const std::filesystem::path& shadersDir,
         u32                          initialSlimeCount,
-        bool                         startMouseLook = true
+        bool                         startMouseLook = true,
+        bool                         enableAudio    = true
     );
     void shutdown(VulkanContext& vk);
 
@@ -89,6 +94,9 @@ private:
     RanchWorld       m_ranchWorld;
     PhysicsWorld     m_physics;
     PlayerController m_player;
+    VacpackViewmodel m_vacpack;
+    HudOverlay       m_hud;
+    AudioEngine      m_audio;
     HeightGrid       m_heightGrid;
 
     ArenaAllocator   m_permArena;
@@ -143,6 +151,10 @@ private:
 
     f32  m_time            = 0.0f;
     f32  m_timeOfDayHours  = 11.5f; // Starts at iconic level3 midday (11:30), advances at 1 game hour / 60s
+    u32  m_dayNumber       = 1u;
+    u32  m_newbucks        = 250u;
+    f32  m_health          = 100.0f;
+    u32  m_cloudNoiseTexIdx = 0u;
     f32  m_lastSolverMs    = 0.0f;
     f32  m_titleAccumSec   = 0.0f;
     u32  m_fpsFrames       = 0;

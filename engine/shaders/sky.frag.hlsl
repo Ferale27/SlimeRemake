@@ -89,18 +89,42 @@ float4 PSMain(SkyVSOut input) : SV_Target0 {
         sky = lerp(sky, pCol, pAlpha);
     }
 
-    // Soft stylized drifting Far, Far Range clouds with directional solar silver-lining
+    // Authentic Steam `SR/AMP/Skybox/Clouds1Layer` using real extracted `PerlinFullSoft_alpha.png`
+    // (faster than multi-octave procedural Perlin and matches Steam's painterly stylized ribbons 1:1)
     if (h > 0.01f) {
-        float2 cloudUv = dir.xz / (h + 0.30f) * 0.85f + float2(gScene.cameraPosTime.w * 0.005f, gScene.cameraPosTime.w * 0.002f);
-        float  n       = fbmClouds(cloudUv);
-        float  nSun    = fbmClouds(cloudUv + sunDir.xz * 0.14f);
-        float  cloud   = smoothstep(0.50f, 0.67f, n) * smoothstep(0.01f, 0.16f, h) * smoothstep(0.86f, 0.26f, h);
-        float  litEdge = saturate((n - nSun) * 2.8f + 0.55f);
-        float3 cloudDark = lerp(horizonCol * 0.88f, zenithCol * 0.75f, nightFactor);
-        float3 cloudLit  = lerp(float3(0.92f, 0.99f, 0.96f), gScene.sunColor.rgb * 1.08f, 0.35f);
-        cloudLit = lerp(cloudLit, float3(0.36f, 0.46f, 0.62f), nightFactor);
-        float3 cloudCol  = lerp(cloudDark, cloudLit, saturate(litEdge * 0.70f + pow(sunDot, 4.0f) * 0.45f));
-        sky = lerp(sky, cloudCol, cloud * lerp(0.76f, 0.42f, nightFactor));
+        uint   cloudTexIdx = (uint)(gScene.fogColor.w + 0.5f);
+        float  t           = gScene.cameraPosTime.w;
+        float2 skyPlane    = dir.xz / (h + 0.34f);
+        float2 uv1         = skyPlane * 0.145f + float2(t * 0.0022f, t * 0.0009f);
+        float2 uv2         = skyPlane * 0.092f + float2(-t * 0.0014f, t * 0.0016f) + float2(0.37f, 0.61f);
+        float  n           = 0.0f;
+        float  nSun        = 0.0f;
+        if (cloudTexIdx > 1u) {
+            float s1    = sampleBindless(cloudTexIdx, SAMPLER_REPEAT, uv1).r;
+            float s2    = sampleBindless(cloudTexIdx, SAMPLER_REPEAT, uv2).r;
+            n           = s1 * 0.62f + s2 * 0.38f;
+            float2 sOff = sunDir.xz * 0.032f;
+            float s1Sun = sampleBindless(cloudTexIdx, SAMPLER_REPEAT, uv1 + sOff).r;
+            float s2Sun = sampleBindless(cloudTexIdx, SAMPLER_REPEAT, uv2 + sOff).r;
+            nSun        = s1Sun * 0.62f + s2Sun * 0.38f;
+        } else {
+            float nBase  = fbmClouds(skyPlane * 0.62f + float2(t * 0.004f, t * 0.0018f));
+            float nBroad = perlinNoise(skyPlane * 0.30f + float2(5.2f, 2.7f));
+            n            = nBase * 0.62f + nBroad * 0.38f;
+            nSun         = n;
+        }
+        float  horizonFade = smoothstep(0.015f, 0.10f, h) * smoothstep(0.92f, 0.22f, h);
+        // Steam `Clouds 1 layer` (`_Softness = 0.043`, `_NoiseRemapMin/Max = 0.432..0.543`):
+        // crisp cartoon cloud islands with clean turquoise underside rim and soft sunlit core
+        float  cloud       = smoothstep(0.492f, 0.518f, n) * horizonFade;
+        float  innerRim    = smoothstep(0.510f, 0.565f, n);
+        float  litEdge     = saturate((n - nSun) * 4.5f + 0.58f);
+        // Exact Steam `Clouds 1 layer` palette: pale mint-cyan core + bright aqua-teal shading rim
+        float3 cloudDark   = lerp(float3(0.32f, 0.86f, 0.88f), float3(0.05f, 0.16f, 0.36f), nightFactor);
+        float3 cloudLit    = lerp(float3(0.76f, 0.99f, 0.95f), gScene.sunColor.rgb * 1.06f, 0.16f);
+        cloudLit           = lerp(cloudLit, float3(0.28f, 0.40f, 0.58f), nightFactor);
+        float3 cloudCol    = lerp(cloudDark, cloudLit, saturate(innerRim * 0.65f + litEdge * 0.45f));
+        sky = lerp(sky, cloudCol, cloud * lerp(0.92f, 0.48f, nightFactor));
     }
 
     // Warm sun/moon halo & soft HDR celestial disc (triggers soft Dual-Kawase Bloom)

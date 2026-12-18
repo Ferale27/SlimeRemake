@@ -61,10 +61,11 @@ int main(int argc, char** argv) {
     }
 
     const bool enableValidation = smokeTest || (SLIME_VALIDATION_DEFAULT != 0);
-    const std::filesystem::path exeDir     = std::filesystem::path(argv[0]).parent_path();
-    const std::filesystem::path phase1Root = resolvePath(exeDir, "assets_cooked/phase1");
-    const std::filesystem::path ranchRoot  = resolvePath(exeDir, "assets_cooked/ranch_home");
-    const std::filesystem::path shadersDir = std::filesystem::exists(exeDir / "shaders")
+    const std::filesystem::path exeDir          = std::filesystem::path(argv[0]).parent_path();
+    const std::filesystem::path phase1Root      = resolvePath(exeDir, "assets_cooked/phase1");
+    const std::filesystem::path ranchRoot       = resolvePath(exeDir, "assets_cooked/ranch_home");
+    const std::filesystem::path uiVacAudioRoot  = resolvePath(exeDir, "assets_cooked/ui_vac_audio");
+    const std::filesystem::path shadersDir      = std::filesystem::exists(exeDir / "shaders")
         ? (exeDir / "shaders")
         : resolvePath(exeDir, "build/shaders");
 
@@ -107,7 +108,7 @@ int main(int argc, char** argv) {
         }
     } else {
         const bool startMouseLook = (!smokeTest && cliScreenshot.empty());
-        if (!ranchScene.init(vk, phase1Root, ranchRoot, shadersDir, initialSlimes, startMouseLook)) {
+        if (!ranchScene.init(vk, phase1Root, ranchRoot, uiVacAudioRoot, shadersDir, initialSlimes, startMouseLook, !smokeTest)) {
             vk.shutdown();
             window.shutdown();
             return 1;

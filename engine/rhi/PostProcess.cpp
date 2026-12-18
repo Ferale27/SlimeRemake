@@ -531,8 +531,8 @@ void PostProcess::endHdrMsaaAndRunPost(
             zFar,
             1.0f / static_cast<f32>(m_aoRaw.extent.width),
             1.0f / static_cast<f32>(m_aoRaw.extent.height),
-            0.85f, // world-space AO radius (meters)
-            1.35f, // AO intensity power
+            0.78f, // world-space AO radius (meters)
+            0.95f, // soft stylized AO power (avoids dark circles under bouncing slimes)
         }};
         runFullPass(m_aoRaw, VK_ATTACHMENT_LOAD_OP_DONT_CARE, m_gtaoPipeline, m_pipeLayout1Tex, m_gtaoSet, pc);
 
@@ -565,7 +565,7 @@ void PostProcess::endHdrMsaaAndRunPost(
         PostPushConstants pc{{
             1.0f / static_cast<f32>(m_extent.width),
             1.0f / static_cast<f32>(m_extent.height),
-            1.02f, // threshold (linear HDR — catches porch lamp, sun, bright specular & bright sky glow)
+            0.95f, // threshold (linear HDR — catches porch lamp, sun, bright specular & bright sky glow)
             0.45f, // soft knee
             0.0f, 0.0f, 0.0f, 0.0f,
         }};
@@ -620,8 +620,8 @@ void PostProcess::renderComposite(VkCommandBuffer cmd) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_compositePipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeLayout3Tex, 0, 1, &m_compositeSet, 0, nullptr);
     PostPushConstants pc{{
-        0.18f, // bloomStrength
-        0.72f, // aoStrength (soft contact darkening without making the game gloomy)
+        0.22f, // bloomStrength
+        0.48f, // aoStrength (soft contact darkening without muddy slime ground shadows)
         1.00f, // exposure
         0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
     }};
